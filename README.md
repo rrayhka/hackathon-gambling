@@ -94,21 +94,37 @@ Hasil situs yang masih LIVE 200 tersimpan otomatis di `live_from_file.json`.
 | `run` | Proses 1 atau beberapa domain spesifik yang kamu temukan sendiri | `.\judol run situs1.com situs2.xyz` |
 | `set-team` | Sinkronkan ulang `TEAM_NAME` & `TEAM_CONTACT` dari `.env` ke semua dossier | `.\judol set-team` |
 | `add-ticket` | Tambahkan nomor tiket resmi (`ref_id`) setelah lapor Komdigi / abuse (+3 poin) | `.\judol add-ticket power138login.com --type ACT_ADUAN --ref-id "KOMDIGI-12345"` |
+| `login` | Buka Chrome (Playwright) untuk login 1x ke `imphnen.dev` (sesi tersimpan lokal) | `.\judol login` |
+| `submit` | **Auto-submit** ke `imphnen.dev` (auto-retry 502/504 gateway + tunggu jeda 5 menit) | `.\judol submit` |
 | `reset-seen` | Hapus cache domain yang pernah dicek (`seen_domains.json`) | `.\judol reset-seen` |
 | `verify` | Audit ulang seluruh checklist playbook & hitung estimasi skor | `.\judol verify` |
 
 ---
 
-## 5. Cara Upload ke Website Hackathon 303
+## 5. Cara Upload Otomatis (Playwright Auto-Submit) & Manual
 
-1. Buka folder `submissions/<seed_domain>/`. Di dalamnya ada 3 file:
-   - `claims.json` — **unggah ke kolom `claims.json`**
-   - `dossier-<seed_domain>.pdf` — **unggah ke kolom `Dossier PDF`**
-   - `abuse_report_draft.md` — draf teks siap copy-paste untuk lapor ke Komdigi / Registrar / Cloudflare
-2. Buka `https://imphnen.dev/hackaton-anti-judol/submit`.
-3. Pilih/seret `claims.json` dan `dossier-<seed_domain>.pdf` untuk domain dengan **poin tertinggi lebih dulu** (4 klaster pertama dinilai penuh `×1.0`, klaster ke-5 dst `×0.5`).
-4. Cek kotak **Preview**: pastikan tidak ada kotak **Diabaikan**, lalu klik **Kirim submission baru**.
-5. Tunggu jeda **5 menit**, lalu lanjut unggah domain berikutnya!
+Karena halaman Submit terkadang lambat atau terkena `502/504 Bad Gateway`, kamu bisa pakai fitur auto-submit berbasis Playwright (tetap patuh jeda resmi 5 menit):
+
+### Langkah A — Login sekali saja (simpan sesi di `.imphnen-profile/`)
+```powershell
+.\judol login
+```
+Browser Chrome akan terbuka ke `https://imphnen.dev/hackaton-anti-judol/submit`. Login seperti biasa ke akun IMPHNEN kamu, lalu kembali ke terminal dan tekan **ENTER**.
+
+### Langkah B — Jalankan Auto-Submit Antrean
+```powershell
+# Submit semua dossier di submissions/ urut dari poin tertinggi (otomatis retry 502/504 & tunggu jeda 5 menit):
+.\judol submit
+
+# Atau cek preview dulu tanpa klik kirim (dry-run):
+.\judol submit --dry-run
+
+# Atau kirim update untuk domain tertentu:
+.\judol submit power138login.com --force
+```
+
+### Alternatif Manual
+Jika ingin upload manual: buka folder `submissions/<seed_domain>/`, unggah `claims.json` dan `dossier-<seed_domain>.pdf` ke `https://imphnen.dev/hackaton-anti-judol/submit` urut dari poin tertinggi (jeda 5 menit antar submit).
 
 ### Tips Tambah +3 Poin (Menuju Cap 20/Klaster)
 1. Buka `submissions/<domain>/abuse_report_draft.md`.

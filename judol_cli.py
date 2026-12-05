@@ -318,6 +318,24 @@ def cmd_set_team(args):
     print(f"Selesai memperbarui team='{args.team}', contact='{args.contact}' pada {count} dossier.")
 
 
+def cmd_login(_args):
+    from submitter import interactive_login
+    interactive_login()
+
+
+def cmd_submit(args):
+    from submitter import submit_queue
+    if args.domains:
+        doms = [clean_domain(d) for d in args.domains]
+    else:
+        summary = _update_summary()
+        doms = [s["seed_domain"] for s in summary]
+    if not doms:
+        print("Belum ada dossier di submissions/. Jalankan dulu: .\\judol hunt --count 5")
+        return
+    submit_queue(doms, force=args.force, headless=args.headless, dry_run=args.dry_run)
+
+
 def cmd_verify(_args):
     key = ""
     env_p = ROOT / ".env"
@@ -424,6 +442,16 @@ def main():
 
     p_reset = sub.add_parser("reset-seen", help="Hapus cache seen_domains.json agar domain yang dulu gagal bisa dicoba lagi")
     p_reset.set_defaults(func=cmd_reset_seen)
+
+    p_login = sub.add_parser("login", help="Buka Chrome (Playwright) untuk login 1x ke imphnen.dev (sesi tersimpan lokal)")
+    p_login.set_defaults(func=cmd_login)
+
+    p_sub = sub.add_parser("submit", help="Auto-upload semua/spesifik dossier ke imphnen.dev dengan retry 502/504 & jeda 5 menit")
+    p_sub.add_argument("domains", nargs="*", help="Domain spesifik (kosongkan untuk submit semua di submissions/ urut poin tertinggi)")
+    p_sub.add_argument("--force", action="store_true", help="Tetap kirim walaupun sudah tercatat di submitted_domains.json (untuk update)")
+    p_sub.add_argument("--headless", action="store_true", help="Jalankan browser tanpa jendela terlihat")
+    p_sub.add_argument("--dry-run", action="store_true", help="Hanya upload file & cek preview tanpa klik tombol Kirim")
+    p_sub.set_defaults(func=cmd_submit)
 
     p_ver = sub.add_parser("verify", help="Verifikasi checklist playbook & hitung estimasi skor semua dossier")
     p_ver.set_defaults(func=cmd_verify)
