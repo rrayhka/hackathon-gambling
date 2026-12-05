@@ -36,6 +36,9 @@ ITEM_POINTS = {
     "ADS_REDIRECT": (3, "AUTO"),
     "ADS_AUDIT": (3, "AUTO"),
     "ADS_STORE": (3, "AUTO"),
+    "ACT_TICKET": (3, "SEMI"),
+    "ACT_ADUAN": (3, "SEMI"),
+    "ACT_ACK": (4, "SEMI"),
 }
 
 
@@ -118,6 +121,15 @@ def compute_verified_claims(ev: dict) -> tuple[list, list, dict]:
         offshore = {"pagcor", "bmm", "bmm testlabs", "mga", "malta gaming", "curacao", "gaming labs", "gli", "itech labs", "lisensi resmi", "berlisensi"}
         if any(x in offshore for x in ha.get("legal_claims", [])):
             claims.append({"item_code": "LEGAL_INCONSISTENT", "evidence_page": 7})
+
+    # Page 9: ACT_* (only if real ref_id tickets have been recorded!)
+    seen_act = set()
+    for tk in ev.get("tickets", []):
+        code = tk.get("item_code", "")
+        ref_id = (tk.get("ref_id") or "").strip()
+        if code in ("ACT_TICKET", "ACT_ADUAN", "ACT_ACK") and ref_id and code not in seen_act:
+            seen_act.add(code)
+            claims.append({"item_code": code, "evidence_page": 9, "ref_id": ref_id})
 
     meta = {
         "signal_classes": signal_classes,
@@ -458,16 +470,32 @@ def build_submission(evidence_path: Path, out_dir: Path, team_name: str = "Tim H
             story.append(Spacer(1, 3))
     story.append(PageBreak())
 
-    # ================= PAGE 9: DRAF PELAPORAN RESMI & PENUTUP =================
-    story.append(Paragraph("Halaman 9 — Rekomendasi Pelaporan Resmi & Penutup", h1))
-    story.append(
-        Paragraph(
-            "Catatan: Submission ini belum mengklaim ACT_TICKET / ACT_ADUAN karena nomor tiket resmi (ref_id) "
-            "hanya boleh dimasukkan setelah laporan benar-benar dikirim. Berikut target pelaporan resmi yang siap ditindaklanjuti:",
-            small,
+    # ================= PAGE 9: TINDAKAN PELAPORAN RESMI & PENUTUP =================
+    story.append(Paragraph("Halaman 9 — Bukti Tindakan Pelaporan Resmi & Penutup", h1))
+    tickets = ev.get("tickets", [])
+    if tickets:
+        act_codes = [c["item_code"] for c in claims if c["item_code"].startswith("ACT_")]
+        story.append(Paragraph(f"<b>Klaim terkait:</b> {', '.join(act_codes)}", small))
+        story.append(Spacer(1, 4))
+        tk_rows = [["Item Code", "Kanal Pelaporan", "Nomor Tiket / Aduan (ref_id)", "Waktu Lapor (WIB)"]]
+        for tk in tickets:
+            tk_rows.append([
+                esc(tk.get("item_code", "-")),
+                esc(tk.get("channel", "-")),
+                esc(tk.get("ref_id", "-")),
+                esc(tk.get("submitted_at", "-")),
+            ])
+        story.append(make_table(tk_rows, col_widths=[28 * mm, 52 * mm, 58 * mm, 44 * mm], font_size=8))
+        story.append(Spacer(1, 6))
+    else:
+        story.append(
+            Paragraph(
+                "Catatan: Submission ini belum mengklaim ACT_TICKET / ACT_ADUAN karena nomor tiket resmi (ref_id) "
+                "hanya dimasukkan setelah laporan benar-benar dikirim. Berikut target pelaporan resmi yang siap ditindaklanjuti:",
+                small,
+            )
         )
-    )
-    story.append(Spacer(1, 4))
+        story.append(Spacer(1, 4))
     ab_rows = [
         ["Jalur Tindakan Resmi", "Target / Kanal Pelaporan"],
         ["Aduan Komdigi / TrustPositif", "https://aduankonten.id/ dan https://trustpositif.komdigi.go.id/"],

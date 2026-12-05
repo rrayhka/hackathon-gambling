@@ -278,26 +278,79 @@ def cmd_auto(args):
 
 
 def cmd_add_ticket(args):
+    import datetime
     dom = clean_domain(args.domain)
     sub_dir = ROOT / "submissions" / dom
     ev_path = ROOT / "evidence" / dom / "evidence.json"
-    c_path = sub_dir / "claims.json"
-    if not c_path.exists() or not ev_path.exists():
-        print(f"Submission untuk {dom} belum ditemukan di {sub_dir}")
+    if not ev_path.exists():
+        print(f"Evidence untuk {dom} belum ditemukan di {ev_path}")
         sys.exit(1)
-    c_obj = json.loads(c_path.read_text(encoding="utf-8"))
-    # Remove existing ACT_* if replacing, or keep unique
-    claims = [cl for cl in c_obj["claims"] if cl["item_code"] != args.type]
-    claims.append({
+    ev = json.loads(ev_path.read_text(encoding="utf-8"))
+    tickets = [t for t in ev.get("tickets", []) if t.get("item_code") != args.type]
+    channel = args.channel or ("Komdigi / TrustPositif (aduankonten.id)" if args.type == "ACT_ADUAN" else "Abuse Desk Registrar / Hosting / Cloudflare")
+    now_wib = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=7))).strftime("%Y-%m-%d %H:%M:%S WIB")
+    tickets.append({
         "item_code": args.type,
-        "evidence_page": 9,
         "ref_id": args.ref_id.strip(),
+        "channel": channel,
+        "submitted_at": now_wib,
     })
-    c_obj["claims"] = claims
-    c_path.write_text(json.dumps(c_obj, indent=2, ensure_ascii=False), encoding="utf-8")
-    print(f"[+] Menambahkan {args.type} (ref_id={args.ref_id}) pada halaman 9 di {c_path}")
-    print("    Catatan: Sertakan bukti nomor tiket ini di halaman 9 PDF (rebuild PDF atau lampirkan di catatan).")
+    ev["tickets"] = tickets
+    ev_path.write_text(json.dumps(ev, indent=2, ensure_ascii=False), encoding="utf-8")
+    build_submission(ev_path, sub_dir, team_name=args.team, contact=args.contact)
     _update_summary()
+    print(f"[+] {args.type} (ref_id={args.ref_id}) ditambahkan ke claims.json & Halaman 9 PDF {dom}!")
+
+
+def cmd_report(args):
+    """Bantu pelaporan resmi ke Komdigi (aduankonten.id) & Abuse Desk, lalu simpan ref_id ke PDF."""
+    import subprocess
+    import webbrowser
+    dom = clean_domain(args.domain)
+    ev_path = ROOT / "evidence" / dom / "evidence.json"
+    if not ev_path.exists():
+        print(f"Evidence untuk {dom} belum ditemukan. Jalankan dulu: .\\judol run {dom}")
+        sys.exit(1)
+    ev = json.loads(ev_path.read_text(encoding="utf-8"))
+    us_link = ev.get("urlscan_meta", {}).get("urlscan_permalink", "-")
+    ip = ev.get("primary_ip", "-")
+    asn = ev.get("ip_info", {}).get("as", "-")
+    reg = ev.get("rdap", {}).get("registrar", "-")
+    abuse_email = ev.get("rdap", {}).get("abuse_email", "-")
+    cl_count = len(ev.get("cluster_domains", []))
+
+    report_text = (
+        f"Laporan Situs Judi Online Ilegal (UU ITE Pasal 27 ayat 2 & KUHP Pasal 303):\n"
+        f"- URL: https://{dom}/\n"
+        f"- IP / ASN: {ip} ({asn})\n"
+        f"- Domain Klaster Terkait: {cl_count} domain\n"
+        f"- Bukti Arsip Publik: {us_link}\n"
+        f"- Diverifikasi aktif: {ev.get('timestamp_human', '-')}\n"
+        f"Mohon pemblokiran segera melalui TrustPositif Komdigi."
+    )
+    # Copy ke clipboard Windows agar tinggal Ctrl+V
+    try:
+        subprocess.run(["clip"], input=report_text.encode("utf-8"), check=False)
+        print("[+] Teks laporan Komdigi SUDAH DISALIN ke clipboard (tinggal Ctrl+V di form aduankonten.id)!")
+    except Exception:
+        pass
+
+    print("\n--- TEKS LAPORAN SIAP TEMPEL ---")
+    print(report_text)
+    print("--------------------------------")
+    print(f"Registrar: {reg} | Email Abuse: {abuse_email}")
+    print("Membuka https://aduankonten.id/ di browser...")
+    webbrowser.open("https://aduankonten.id/")
+
+    ref_id = input("\n>>> Setelah kirim laporan, masukkan Nomor Aduan/Tiket (ref_id) [Enter untuk lewati]: ").strip()
+    if ref_id:
+        args.type = args.type or "ACT_ADUAN"
+        args.ref_id = ref_id
+        args.channel = "Komdigi / TrustPositif (aduankonten.id)" if args.type == "ACT_ADUAN" else f"Abuse Desk ({reg})"
+        cmd_add_ticket(args)
+        print(f"[+] Siap kirim update dengan: .\\judol submit {dom} --force")
+    else:
+        print("Dilewati. Kamu bisa tambahkan nanti kapan saja lewat: .\\judol add-ticket ...")
 
 
 def cmd_set_team(args):
@@ -434,11 +487,21 @@ def main():
     p_team.add_argument("--contact", default=DEFAULT_CONTACT, help="Email kontak baru (default dari .env TEAM_CONTACT)")
     p_team.set_defaults(func=cmd_set_team)
 
-    p_tick = sub.add_parser("add-ticket", help="Tambahkan ref_id laporan resmi (ACT_ADUAN / ACT_TICKET) ke claims.json")
+    p_tick = sub.add_parser("add-ticket", help="Tambahkan ref_id laporan resmi (ACT_ADUAN / ACT_TICKET) ke claims.json & Halaman 9 PDF")
     p_tick.add_argument("domain", help="Seed domain")
     p_tick.add_argument("--type", choices=["ACT_ADUAN", "ACT_TICKET", "ACT_ACK"], required=True, help="Jenis item tindakan")
     p_tick.add_argument("--ref-id", required=True, help="Nomor tiket / aduan resmi")
+    p_tick.add_argument("--channel", default="", help="Nama kanal pelaporan (opsional)")
+    p_tick.add_argument("--team", default=DEFAULT_TEAM, help="Nama tim")
+    p_tick.add_argument("--contact", default=DEFAULT_CONTACT, help="Email kontak")
     p_tick.set_defaults(func=cmd_add_ticket)
+
+    p_rep = sub.add_parser("report", help="Buka aduankonten.id + auto-copy teks laporan ke clipboard -> input ref_id -> rebuild PDF (+3 poin)")
+    p_rep.add_argument("domain", help="Seed domain yang mau dilaporkan")
+    p_rep.add_argument("--type", choices=["ACT_ADUAN", "ACT_TICKET"], default="ACT_ADUAN", help="Jenis klaim (default: ACT_ADUAN)")
+    p_rep.add_argument("--team", default=DEFAULT_TEAM, help="Nama tim")
+    p_rep.add_argument("--contact", default=DEFAULT_CONTACT, help="Email kontak")
+    p_rep.set_defaults(func=cmd_report)
 
     p_reset = sub.add_parser("reset-seen", help="Hapus cache seen_domains.json agar domain yang dulu gagal bisa dicoba lagi")
     p_reset.set_defaults(func=cmd_reset_seen)

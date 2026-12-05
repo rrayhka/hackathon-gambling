@@ -93,7 +93,8 @@ Hasil situs yang masih LIVE 200 tersimpan otomatis di `live_from_file.json`.
 | `auto` | Proses `N` kandidat terbaik dari `top_live_candidates.json` yang belum disubmit | `.\judol auto --count 3` |
 | `run` | Proses 1 atau beberapa domain spesifik yang kamu temukan sendiri | `.\judol run situs1.com situs2.xyz` |
 | `set-team` | Sinkronkan ulang `TEAM_NAME` & `TEAM_CONTACT` dari `.env` ke semua dossier | `.\judol set-team` |
-| `add-ticket` | Tambahkan nomor tiket resmi (`ref_id`) setelah lapor Komdigi / abuse (+3 poin) | `.\judol add-ticket power138login.com --type ACT_ADUAN --ref-id "KOMDIGI-12345"` |
+| `report` | Buka `aduankonten.id` + auto-copy teks laporan ke clipboard -> simpan `ref_id` ke PDF (+3 poin) | `.\judol report power138login.com` |
+| `add-ticket` | Tambahkan nomor tiket resmi (`ref_id`) ke `claims.json` & Halaman 9 PDF (+3 poin) | `.\judol add-ticket power138login.com --type ACT_ADUAN --ref-id "KOMDIGI-12345"` |
 | `login` | Buka Chrome (Playwright) untuk login 1x ke `imphnen.dev` (sesi tersimpan lokal) | `.\judol login` |
 | `submit` | **Auto-submit** ke `imphnen.dev` (auto-retry 502/504 gateway + tunggu jeda 5 menit) | `.\judol submit` |
 | `reset-seen` | Hapus cache domain yang pernah dicek (`seen_domains.json`) | `.\judol reset-seen` |
