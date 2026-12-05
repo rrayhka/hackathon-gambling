@@ -5,3 +5,4 @@ evidence/
 submissions/
 discovered_candidates.json
 top_live_candidates.json
+live_from_file.json

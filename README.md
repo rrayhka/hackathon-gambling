@@ -70,6 +70,17 @@ Cukup jalankan **1 perintah** di terminal (Windows pakai `.\judol`, Linux/macOS 
 5. Membangun `claims.json`, `dossier-<domain>.pdf` (9 halaman dengan text layer), dan `abuse_report_draft.md`.
 6. Menjalankan `verify` otomatis dan menampilkan tabel skor serta status `PASS=True`.
 
+### Mode List Sendiri (`from-file`) — Punya daftar domain sendiri?
+Kalau kamu sudah punya file teks berisi daftar domain (misalnya `links-website-haram.txt`, 1 domain per baris), jalankan 1 perintah ini:
+```powershell
+# Cek paralel 300 kandidat judol -> saring yang BENAR-BENAR LIVE HTTP 200 (bukan parked/blokir) -> langsung buat 5 dossier
+.\judol from-file links-website-haram.txt --count 5 --max-check 300
+
+# Atau hanya cek dulu mana saja yang masih LIVE 200 (tanpa bikin PDF dulu):
+.\judol from-file links-website-haram.txt --probe-only --max-check 500
+```
+Hasil situs yang masih LIVE 200 tersimpan otomatis di `live_from_file.json`.
+
 ---
 
 ## 4. Perintah CLI Lainnya (Lengkap)
@@ -77,6 +88,7 @@ Cukup jalankan **1 perintah** di terminal (Windows pakai `.\judol`, Linux/macOS 
 | Perintah | Fungsi | Contoh |
 |---|---|---|
 | `hunt` | **Sekali jalan** (discover + probe + OSINT + AI + PDF + verify) | `.\judol hunt --count 5 -q "slot88" "toto 4d" --days 2` |
+| `from-file` | **Dari file list sendiri**: saring LIVE 200 judol paralel -> buat dossier | `.\judol from-file links-website-haram.txt --count 5 --max-check 300` |
 | `discover` | Hanya cari & probe kandidat baru (simpan ke `top_live_candidates.json`) | `.\judol discover -q "deposit qris" "rtp live" --days 3` |
 | `auto` | Proses `N` kandidat terbaik dari `top_live_candidates.json` yang belum disubmit | `.\judol auto --count 3` |
 | `run` | Proses 1 atau beberapa domain spesifik yang kamu temukan sendiri | `.\judol run situs1.com situs2.xyz` |

@@ -5,8 +5,12 @@ Menggunakan OSINT halaman publik + Netra DeepSeek API (.env) -> claims.json + Do
 """
 import argparse
 import json
+import os
+import re
 import sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+import requests
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "tools"))
@@ -14,7 +18,6 @@ sys.path.insert(0, str(ROOT / "tools"))
 from collect import collect_target, clean_domain, load_env
 from build_dossier import build_submission, ITEM_POINTS
 from pypdf import PdfReader
-import os
 
 load_env()
 DEFAULT_TEAM = os.environ.get("TEAM_NAME", "KDM VS Zeus")
@@ -86,6 +89,127 @@ def cmd_run(args):
         build_submission(ev_dir / "evidence.json", sub_dir, team_name=args.team, contact=args.contact)
     _update_summary()
     cmd_verify(args)
+
+
+JUDOL_DOMAIN_RE = re.compile(
+    r"(judi|slot|toto|togel|poker|bet|casino|qiu|domino|sabung|bola|sbobet|bandar|agen|jackpot|maxwin|gacor|rtp|hoki|cuan|jp|dewa|raja|taruhan|baccarat|roulette|pkv|idn|88|138|168|303|4d|777|99)",
+    re.I,
+)
+ADULT_SKIP_RE = re.compile(
+    r"(bokep|porn|sex|xxx|fuck|nude|milf|gay|tube|entot|ngentot|bugil|mesum|jav|hentai|adult|camgirl|escort|obatkuat)",
+    re.I,
+)
+FREE_HOSTS = (
+    ".blogspot.com", ".wordpress.com", ".tumblr.com", ".jimdo.com",
+    ".peperonity.com", ".hexat.com", ".heck.in", ".weebly.com", ".wixsite.com",
+)
+PARKED_BLOCK_RE = re.compile(
+    r"(domain is for sale|buy this domain|sedoparking|afternic|hugedomains|dan\.com|parkingcrew|"
+    r"internetpositif|trustpositif|aduankonten|situs diblokir|blockpage|blocked by|kominfo|komdigi|"
+    r"this domain has expired|expired domain|parked free)",
+    re.I,
+)
+LIVE_JUDOL_KWS = [
+    "slot", "gacor", "rtp", "deposit", "withdraw", "pragmatic", "pg soft",
+    "togel", "toto", "poker", "casino", "sbobet", "bonus", "jackpot",
+    "maxwin", "bandar", "link alternatif", "livechat", "daftar", "login",
+    "judi", "domino", "sabung", "pagcor", "mahjong",
+]
+PROBE_HDR = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+}
+
+
+def _probe_single_domain(dom: str, timeout: int = 6):
+    for scheme in ("https", "http"):
+        url = f"{scheme}://{dom}/"
+        try:
+            r = requests.get(url, headers=PROBE_HDR, timeout=timeout, allow_redirects=True)
+            if r.status_code != 200 or len(r.text) < 2000:
+                continue
+            txt = r.text.lower()
+            if PARKED_BLOCK_RE.search(txt[:8000]):
+                return None
+            kw_hits = [k for k in LIVE_JUDOL_KWS if k in txt]
+            if len(kw_hits) < 4:
+                continue
+            has_apk = ".apk" in txt
+            has_tr = bool(re.search(r"G-[A-Z0-9]{6,12}|GTM-[A-Z0-9]{5,10}|ca-pub-|fbq\(|tawk\.to|livechat|lc\.chat", r.text))
+            has_leg = any(k in txt for k in ["pagcor", "bmm", "curacao", "mga", "18+", "lisensi"])
+            score = len(kw_hits) + (3 if has_apk else 0) + (3 if has_tr else 0) + (2 if has_leg else 0)
+            m_title = re.search(r"<title[^>]*>(.*?)</title>", r.text, re.I | re.S)
+            title = re.sub(r"\s+", " ", m_title.group(1)).strip()[:80] if m_title else ""
+            return {
+                "domain": dom,
+                "final_url": r.url,
+                "status": r.status_code,
+                "score": score,
+                "kw_count": len(kw_hits),
+                "has_apk": has_apk,
+                "has_tracker": has_tr,
+                "has_legal": has_leg,
+                "title": title,
+            }
+        except Exception:
+            continue
+    return None
+
+
+def cmd_from_file(args):
+    fpath = Path(args.file)
+    if not fpath.exists():
+        print(f"File tidak ditemukan: {fpath}")
+        sys.exit(1)
+
+    existing = {p.name for p in (ROOT / "submissions").iterdir() if p.is_dir()} if (ROOT / "submissions").exists() else set()
+    raw_lines = fpath.read_text(encoding="utf-8", errors="ignore").splitlines()
+    candidates = []
+    seen = set()
+    for line in raw_lines:
+        d = clean_domain(line.strip())
+        if not d or "." not in d or d in seen or d in existing:
+            continue
+        if d.endswith(FREE_HOSTS):
+            continue
+        if ADULT_SKIP_RE.search(d):
+            continue
+        if not args.all_domains and not JUDOL_DOMAIN_RE.search(d):
+            continue
+        seen.add(d)
+        candidates.append(d)
+
+    to_check = candidates[: args.max_check]
+    print(f"[1/2] Total baris={len(raw_lines)} | Kandidat judol unik={len(candidates)} | Cek live={len(to_check)} (workers={args.workers})...")
+
+    live_hits = []
+    checked = 0
+    with ThreadPoolExecutor(max_workers=args.workers) as ex:
+        futs = {ex.submit(_probe_single_domain, d, args.timeout): d for d in to_check}
+        for fut in as_completed(futs):
+            checked += 1
+            res = fut.result()
+            if res:
+                live_hits.append(res)
+                print(
+                    f"  [LIVE 200] sc={res['score']:2d} | {res['domain']:28s} | kw={res['kw_count']:2d} | "
+                    f"apk={str(res['has_apk']):5s} | tr={str(res['has_tracker']):5s} | {res['title'][:45]}"
+                )
+            if checked % 100 == 0:
+                print(f"  ... dicek {checked}/{len(to_check)} domain, ketemu {len(live_hits)} live judol 200")
+
+    live_hits.sort(key=lambda x: x["score"], reverse=True)
+    out_json = ROOT / "live_from_file.json"
+    out_json.write_text(json.dumps(live_hits, indent=2, ensure_ascii=False), encoding="utf-8")
+    print(f"\nSelesai cek! Ditemukan {len(live_hits)} situs judol LIVE HTTP 200 (disimpan ke live_from_file.json).")
+
+    if args.probe_only or not live_hits:
+        return
+
+    picked = [h["domain"] for h in live_hits[: args.count]]
+    print(f"\n[2/2] Memproses top {len(picked)} situs live ke OSINT + Netra DeepSeek + Dossier PDF: {', '.join(picked)}")
+    args.domains = picked
+    args.rebuild_only = False
+    cmd_run(args)
 
 
 def cmd_hunt(args):
@@ -230,6 +354,18 @@ def main():
     p_run.add_argument("--contact", default=DEFAULT_CONTACT, help="Email kontak tim (default dari .env TEAM_CONTACT)")
     p_run.add_argument("--rebuild-only", action="store_true", help="Hanya rebuild PDF & claims.json dari evidence.json yang sudah ada")
     p_run.set_defaults(func=cmd_run)
+
+    p_file = sub.add_parser("from-file", help="Cek list domain (misal links-website-haram.txt) -> saring LIVE 200 judol -> buat dossier")
+    p_file.add_argument("file", help="Path file berisi daftar domain (1 domain per baris)")
+    p_file.add_argument("--count", type=int, default=5, help="Jumlah situs live teratas yang akan dibuat dossier (default: 5)")
+    p_file.add_argument("--max-check", type=int, default=300, help="Maksimal kandidat judol yang dicek live (default: 300)")
+    p_file.add_argument("--workers", type=int, default=25, help="Jumlah thread paralel saat cek HTTP 200 (default: 25)")
+    p_file.add_argument("--timeout", type=int, default=6, help="Timeout HTTP per domain dalam detik (default: 6)")
+    p_file.add_argument("--all-domains", action="store_true", help="Cek semua domain (jangan hanya pre-filter nama domain judol)")
+    p_file.add_argument("--probe-only", action="store_true", help="Hanya cek yang LIVE 200 & simpan ke live_from_file.json (tanpa buat PDF)")
+    p_file.add_argument("--team", default=DEFAULT_TEAM, help="Nama tim (default dari .env TEAM_NAME)")
+    p_file.add_argument("--contact", default=DEFAULT_CONTACT, help="Email kontak tim (default dari .env TEAM_CONTACT)")
+    p_file.set_defaults(func=cmd_from_file)
 
     p_hunt = sub.add_parser("hunt", help="SEKALI JALAN: cari situs baru -> probe -> OSINT + Netra AI -> PDF + claims.json + verify")
     p_hunt.add_argument("--count", type=int, default=5, help="Jumlah domain baru yang akan dibuat dossier (default: 5)")
