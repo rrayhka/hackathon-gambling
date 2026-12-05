@@ -1,82 +1,127 @@
-# Hackathon 303 — OSINT & Dossier CLI
+# Hackathon 303 — OSINT & Dossier Automation CLI
 
-Pipeline CLI mandiri untuk menemukan, memverifikasi, dan mendokumentasikan situs judi online ilegal di Indonesia (100% OSINT halaman publik + analisis **Netra DeepSeek API**) menjadi paket siap unggah (`claims.json`, Dossier PDF ber-*text layer*, dan draf laporan abuse resmi) untuk **Hackathon 303 (IMPHNEN)**.
+Tool CLI mandiri untuk **Hackathon 303 (IMPHNEN)** yang mengotomatiskan seluruh alur investigasi situs judi online ilegal di Indonesia **dalam 1 perintah**:
+1. **Cari & Filter Otomatis** situs judol aktif terbaru lewat `urlscan.io` (bisa pakai kata kunci custom agar jadi *pelapor pertama*).
+2. **Kumpulkan Bukti OSINT Halaman Publik** (HTTP headers, redirect chain, DNS `1.1.1.1`/`8.8.8.8`, RDAP/WHOIS, TLS SAN & `crt.sh`, favicon MurmurHash3 `mmh3`, klaster operator tanpa false positive Cloudflare/sekolah, tracker/GA/GTM/AdSense/Pixel, link APK, klaim legalitas, dan screenshot ber-timestamp WIB).
+3. **Analisis Forensik dengan Netra DeepSeek API** (`deepseek/deepseek-v4.1-flash:uncensored`) sehingga log pemakaian API key tim tercatat di panitia dan hasil analisis masuk ke dossier.
+4. **Generate Paket Siap Upload**: `claims.json`, Dossier PDF 9 halaman ber-*text layer* (bukan gambar scan), dan draf laporan abuse resmi untuk Komdigi / Registrar / Cloudflare.
+5. **Verifikasi Otomatis Checklist Playbook** sebelum upload (memastikan `ai_used` menyebut `deepseek`, `evidence_page` tepat, text layer lengkap, dan **0 kebocoran API key**).
 
-## Prasyarat
-- **Python 3.10+**
-- **Google Chrome** (opsional, untuk screenshot halaman langsung; jika tidak tersedia otomatis fallback ke screenshot arsip `urlscan.io`)
-- **API Key Netra** dari dashboard tim di `imphnen.dev/hackaton-anti-judol/tim`
+---
 
-## Setup Cepat (1 Menit)
+## 1. Prasyarat
 
-### 1. Install dependensi Python
+- **Python 3.10 atau lebih baru** (cek dengan `python --version`)
+- **Git** (untuk clone repo)
+- **Google Chrome** (opsional, untuk screenshot live; jika tidak terpasang, skrip otomatis menggunakan screenshot arsip `urlscan.io`)
+- **API Key Netra** dari dashboard tim di `https://imphnen.dev/hackaton-anti-judol/tim`
+
+---
+
+## 2. Setup Awal (Cukup Sekali, ~1 Menit)
+
+### Langkah 1 — Clone repository
+```powershell
+git clone https://github.com/rrayhka/heketon-judol.git
+cd heketon-judol
+```
+
+### Langkah 2 — Install library Python
 ```powershell
 pip install -r requirements.txt
 ```
 
-### 2. Konfigurasi `.env`
-Salin `.env.example` menjadi `.env`, lalu isi `NETRA_API_KEY`, `TEAM_NAME`, dan `TEAM_CONTACT`:
+### Langkah 3 — Buat file `.env`
+Salin template `.env.example` menjadi `.env`:
 ```powershell
 copy .env.example .env
 ```
-Isi `.env`:
+(Di Linux/macOS gunakan `cp .env.example .env`.)
+
+Buka file `.env` lalu isi sesuai data tim kamu:
 ```env
 NETRA_API_KEY=isi_api_key_netra_dari_dashboard_tim
 TEAM_NAME=KDM VS Zeus
-TEAM_CONTACT=email_kamu@gmail.com
+TEAM_CONTACT=khyar075@gmail.com
 ```
-> **Catatan keamanan:** Jangan pernah membagikan file `.env` atau menempelkan API key ke repo publik/screenshot. File `.env` sudah masuk di `.gitignore`.
+> **PENTING:** Jangan pernah membagikan file `.env` ke chat grup, screenshot, atau repo publik. File `.env` sudah otomatis diabaikan oleh `.gitignore`.
 
-## Cara Pakai CLI
+---
 
-Di Windows bisa langsung pakai `.\judol` (atau `python judol_cli.py` di Windows/Linux/macOS). Semua perintah otomatis membaca `TEAM_NAME` dan `TEAM_CONTACT` dari `.env`.
+## 3. Cara Pakai: Sekali Jalan Langsung Dapat (`hunt`)
 
-### 1. Cari kandidat situs judol aktif baru
+Cukup jalankan **1 perintah** di terminal (Windows pakai `.\judol`, Linux/macOS pakai `python judol_cli.py`):
+
+### Mode Default (cari 5 situs baru dalam 3 hari terakhir -> langsung jadi PDF & JSON)
 ```powershell
-.\judol discover
+.\judol hunt --count 5
 ```
-Mencari domain aktif terbaru lewat `urlscan.io` lalu otomatis melakukan *probe* dan menyimpan kandidat terbaik ke `top_live_candidates.json`.
 
-### 2. Generate paket submission otomatis (N klaster baru)
+### Mode Kata Kunci Custom (paling ampuh biar jadi Pelapor Pertama!)
 ```powershell
-.\judol auto --count 5
-```
-Otomatis mengambil 5 kandidat terbaik yang belum pernah diproses, mengumpulkan bukti OSINT publik (DNS, RDAP/WHOIS, header HTTP, TLS/crt.sh, favicon `mmh3`, klaster `urlscan.io`, screenshot), memanggil **Netra DeepSeek API**, membuat `claims.json` + Dossier PDF 9 halaman + draf laporan abuse, lalu menjalankan verifikasi checklist.
-
-### 3. Generate untuk domain tertentu
-```powershell
-.\judol run contoh1.com contoh2.xyz
+.\judol hunt --count 5 -q "mahjong ways" "deposit dana" "slot88" "bandar togel" --days 2
 ```
 
-### 4. Sinkronkan nama tim & email dari `.env` ke semua dossier
-Jika kamu baru saja mengganti `TEAM_NAME` atau `TEAM_CONTACT` di `.env`:
-```powershell
-.\judol set-team
-```
-(Atau override manual: `.\judol set-team --team "Nama Lain" --contact "lain@gmail.com"`.)
+**Apa yang otomatis terjadi saat `.\judol hunt` dijalankan?**
+1. Mencari domain judol aktif di `urlscan.io` sesuai kata kunci & rentang `--days`.
+2. Melakukan *probe* live HTTP untuk menyaring situs yang benar-benar aktif (`HTTP 200`), berbahasa Indonesia, dan punya banyak sinyal bukti (kata kunci judol, tracker, APK, klaim legal).
+3. Mengambil top `N` domain **yang belum pernah diproses** di folder `submissions/`.
+4. Menjalankan OSINT lengkap + memanggil **Netra DeepSeek API** + mengambil screenshot ber-timestamp WIB.
+5. Membangun `claims.json`, `dossier-<domain>.pdf` (9 halaman dengan text layer), dan `abuse_report_draft.md`.
+6. Menjalankan `verify` otomatis dan menampilkan tabel skor serta status `PASS=True`.
 
-### 5. Verifikasi checklist playbook & estimasi skor
-```powershell
-.\judol verify
-```
-Memastikan semua file di `submissions/` lolos checklist:
-- `seed_domain` valid (huruf kecil, tanpa `www`/path/port)
-- `ai_used` menyebut `deepseek`
-- Semua 9 halaman PDF memiliki *selectable text layer*
-- Semua `evidence_page` menunjuk halaman fisik PDF yang tepat
-- Ukuran file sesuai batas (`claims.json` < 64 KB, PDF < 25 MB)
-- 0 kebocoran `NETRA_API_KEY` di JSON maupun PDF
+---
 
-### 6. Tambah `ref_id` laporan resmi (+3 poin)
-Setelah mengirim laporan ke Komdigi (`aduankonten.id`) atau abuse desk registrar/Cloudflare menggunakan draf di `submissions/<domain>/abuse_report_draft.md`, tambahkan nomor tiketnya:
-```powershell
-.\judol add-ticket power138login.com --type ACT_ADUAN --ref-id "KOMDIGI-12345"
-```
+## 4. Perintah CLI Lainnya (Lengkap)
 
-## Struktur Output
-Setiap domain yang selesai diproses tersimpan di `submissions/<seed_domain>/`:
-- `claims.json` — file klaim siap unggah
-- `dossier-<seed_domain>.pdf` — dossier PDF 9 halaman dengan *text layer*
-- `abuse_report_draft.md` — draf laporan resmi untuk Komdigi / Registrar / Hosting / Cloudflare
+| Perintah | Fungsi | Contoh |
+|---|---|---|
+| `hunt` | **Sekali jalan** (discover + probe + OSINT + AI + PDF + verify) | `.\judol hunt --count 5 -q "slot88" "toto 4d" --days 2` |
+| `discover` | Hanya cari & probe kandidat baru (simpan ke `top_live_candidates.json`) | `.\judol discover -q "deposit qris" "rtp live" --days 3` |
+| `auto` | Proses `N` kandidat terbaik dari `top_live_candidates.json` yang belum disubmit | `.\judol auto --count 3` |
+| `run` | Proses 1 atau beberapa domain spesifik yang kamu temukan sendiri | `.\judol run situs1.com situs2.xyz` |
+| `set-team` | Sinkronkan ulang `TEAM_NAME` & `TEAM_CONTACT` dari `.env` ke semua dossier | `.\judol set-team` |
+| `add-ticket` | Tambahkan nomor tiket resmi (`ref_id`) setelah lapor Komdigi / abuse (+3 poin) | `.\judol add-ticket power138login.com --type ACT_ADUAN --ref-id "KOMDIGI-12345"` |
+| `verify` | Audit ulang seluruh checklist playbook & hitung estimasi skor | `.\judol verify` |
 
-Unggah `claims.json` dan `dossier-<seed_domain>.pdf` di `imphnen.dev/hackaton-anti-judol/submit` (jeda 5 menit antar submit).
+---
+
+## 5. Cara Upload ke Website Hackathon 303
+
+1. Buka folder `submissions/<seed_domain>/`. Di dalamnya ada 3 file:
+   - `claims.json` — **unggah ke kolom `claims.json`**
+   - `dossier-<seed_domain>.pdf` — **unggah ke kolom `Dossier PDF`**
+   - `abuse_report_draft.md` — draf teks siap copy-paste untuk lapor ke Komdigi / Registrar / Cloudflare
+2. Buka `https://imphnen.dev/hackaton-anti-judol/submit`.
+3. Pilih/seret `claims.json` dan `dossier-<seed_domain>.pdf` untuk domain dengan **poin tertinggi lebih dulu** (4 klaster pertama dinilai penuh `×1.0`, klaster ke-5 dst `×0.5`).
+4. Cek kotak **Preview**: pastikan tidak ada kotak **Diabaikan**, lalu klik **Kirim submission baru**.
+5. Tunggu jeda **5 menit**, lalu lanjut unggah domain berikutnya!
+
+### Tips Tambah +3 Poin (Menuju Cap 20/Klaster)
+1. Buka `submissions/<domain>/abuse_report_draft.md`.
+2. Kirim laporan resmi ke **Komdigi (`https://aduankonten.id/`)** atau abuse desk registrar/Cloudflare yang tertera di draf tersebut.
+3. Setelah mendapat nomor aduan/tiket resmi (`ref_id`), jalankan:
+   ```powershell
+   .\judol add-ticket <domain> --type ACT_ADUAN --ref-id "<NOMOR_ADUAN>"
+   ```
+4. Setelah jeda 5 menit selesai, kirim ulang `claims.json` + PDF untuk domain yang sama sebagai **Update** (maks 5 update per seed).
+
+---
+
+## 6. Strategi Skor Maksimal
+
+- **Kejar Pelapor Pertama:** Gunakan `--days 1` atau `--days 2` dan variasi kata kunci unik (`"slot777"`, `"pg soft"`, `"toto macau"`, `"gates of olympus"`, `"deposit pulsa"`, `"sbobet"`, `"slot gacor hari ini"`) agar menemukan klaster baru yang belum dilaporkan tim lain (poin 100%, bukan kredit konfirmasi 10%).
+- **Beda Operator/Klaster:** Jangan submit subdomain dari domain yang sudah disubmit (misal `a.situs.com` lalu `b.situs.com`) karena dihitung 0.
+- **Jangan Overclaim:** Skrip ini hanya mengklaim `item_code` yang benar-benar ada bukti teksnya di halaman PDF terkait untuk menghindari penalti `-2 poin` saat audit panitia.
+
+---
+
+## 7. Troubleshooting
+
+| Masalah | Penyebab & Solusi |
+|---|---|
+| `.\judol` tidak dikenali di PowerShell | Pastikan kamu berada di folder repo, atau jalankan `python judol_cli.py ...` |
+| `NETRA_API_KEY tidak ditemukan` | Cek file `.env`, pastikan format `NETRA_API_KEY=sk-...` tanpa spasi berlebih |
+| `HTTP 429` dari Netra API | Batas laju Netra adalah 30 request/menit; tunggu 1 menit lalu jalankan ulang |
+| `Semua kandidat sudah diproses` | Jalankan `.\judol hunt -q "kata kunci baru" --days 3` untuk cari domain baru |
+| `pip install` gagal | Pastikan memakai Python 3.10+ dan jalankan `python -m pip install --only-binary=:all: -r requirements.txt` |

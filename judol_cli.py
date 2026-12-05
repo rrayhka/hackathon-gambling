@@ -88,6 +88,15 @@ def cmd_run(args):
     cmd_verify(args)
 
 
+def cmd_hunt(args):
+    """Sekali jalan: discover -> probe -> auto collect + Netra DeepSeek + PDF + verify."""
+    print("=== [TAHAP 1/3] DISCOVER & PROBE KANDIDAT AKTIF ===")
+    cmd_discover(args)
+    print(f"\n=== [TAHAP 2/3] COLLECT OSINT + NETRA DEEPSEEK + GENERATE DOSSIER (count={args.count}) ===")
+    cmd_auto(args)
+    print("=== [TAHAP 3/3] SELESAI! File siap upload ada di folder submissions/<domain>/ ===")
+
+
 def cmd_auto(args):
     top_p = ROOT / "top_live_candidates.json"
     if not top_p.exists():
@@ -221,6 +230,14 @@ def main():
     p_run.add_argument("--contact", default=DEFAULT_CONTACT, help="Email kontak tim (default dari .env TEAM_CONTACT)")
     p_run.add_argument("--rebuild-only", action="store_true", help="Hanya rebuild PDF & claims.json dari evidence.json yang sudah ada")
     p_run.set_defaults(func=cmd_run)
+
+    p_hunt = sub.add_parser("hunt", help="SEKALI JALAN: cari situs baru -> probe -> OSINT + Netra AI -> PDF + claims.json + verify")
+    p_hunt.add_argument("--count", type=int, default=5, help="Jumlah domain baru yang akan dibuat dossier (default: 5)")
+    p_hunt.add_argument("--query", "-q", nargs="+", help='Kata kunci custom (misal: -q "mahjong ways" "deposit dana" "slot88")')
+    p_hunt.add_argument("--days", type=int, default=3, help="Rentang hari terakhir di urlscan.io (default: 3 agar fresh)")
+    p_hunt.add_argument("--team", default=DEFAULT_TEAM, help="Nama tim (default dari .env TEAM_NAME)")
+    p_hunt.add_argument("--contact", default=DEFAULT_CONTACT, help="Email kontak tim (default dari .env TEAM_CONTACT)")
+    p_hunt.set_defaults(func=cmd_hunt)
 
     p_auto = sub.add_parser("auto", help="Otomatis proses N kandidat terbaik yang belum pernah disubmit")
     p_auto.add_argument("--count", type=int, default=3, help="Jumlah domain baru yang akan diproses (default: 3)")
