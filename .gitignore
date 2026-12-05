@@ -1,0 +1,7 @@
+.env
+__pycache__/
+*.pyc
+evidence/
+submissions/
+discovered_candidates.json
+top_live_candidates.json

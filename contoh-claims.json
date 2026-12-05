@@ -1,0 +1,67 @@
+{
+  "submission_id": "SUB-000123",
+  "team": "Garuda Null",
+  "seed_domain": "contoh-slot123.xyz",
+  "category_claim": "judol",
+  "found_at": "2026-12-05T14:20:00+07:00",
+  "claims": [
+    {
+      "item_code": "EVID_BASIC",
+      "evidence_page": 3
+    },
+    {
+      "item_code": "LINK_ALT",
+      "evidence_page": 4
+    },
+    {
+      "item_code": "KLASTER_SIG2",
+      "evidence_page": 4
+    },
+    {
+      "item_code": "KLASTER_3",
+      "evidence_page": 4
+    },
+    {
+      "item_code": "PAY_BANK",
+      "evidence_page": 5
+    },
+    {
+      "item_code": "PAY_QRIS",
+      "evidence_page": 5
+    },
+    {
+      "item_code": "PAY_VA",
+      "evidence_page": 5
+    },
+    {
+      "item_code": "ADS_NETWORK",
+      "evidence_page": 6
+    },
+    {
+      "item_code": "ADS_REDIRECT",
+      "evidence_page": 6
+    },
+    {
+      "item_code": "ACT_TICKET",
+      "evidence_page": 7,
+      "ref_id": "HS-2291-XYZ"
+    }
+  ],
+  "cluster_claim": [
+    "slot123-login.com",
+    "slot123-rtp.net",
+    "hoki123-slot.com",
+    "gacor88-slot.net",
+    "slot123-apk.com"
+  ],
+  "tools_used": [
+    "curl",
+    "crt.sh",
+    "urlscan.io",
+    "Google Ad Library"
+  ],
+  "ai_used": [
+    "deepseek/deepseek-v4.1-flash:uncensored via Netra (api.netraruntime.com)"
+  ],
+  "contact": "ketua@example.com"
+}
