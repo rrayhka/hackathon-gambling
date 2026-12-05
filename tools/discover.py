@@ -2,8 +2,36 @@ import json
 import sys
 import time
 from collections import defaultdict
+from pathlib import Path
 from urllib.parse import urlparse
 import requests
+
+def load_excluded_domains() -> set:
+    excluded = set()
+    # 1. Domains already in submissions/ + their cluster_claim mirrors
+    sub_root = Path("submissions")
+    if sub_root.exists():
+        for d in sub_root.iterdir():
+            if d.is_dir():
+                excluded.add(d.name.lower())
+                c_p = d / "claims.json"
+                if c_p.exists():
+                    try:
+                        c_obj = json.loads(c_p.read_text(encoding="utf-8"))
+                        if c_obj.get("seed_domain"):
+                            excluded.add(c_obj["seed_domain"].lower())
+                        for cd in c_obj.get("cluster_claim", []):
+                            excluded.add(cd.lower())
+                    except Exception:
+                        pass
+    # 2. Domains previously seen/probed in seen_domains.json
+    seen_p = Path("seen_domains.json")
+    if seen_p.exists():
+        try:
+            excluded.update(x.lower() for x in json.loads(seen_p.read_text(encoding="utf-8")))
+        except Exception:
+            pass
+    return excluded
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -58,8 +86,10 @@ def main(custom_queries=None, days=7):
     else:
         queries = QUERIES
 
+    excluded = load_excluded_domains()
+    skipped_seen = 0
     for q in queries:
-        results = search_urlscan(q, size=35)
+        results = search_urlscan(q, size=50)
         for item in results:
             page = item.get("page", {})
             task = item.get("task", {})
@@ -68,6 +98,9 @@ def main(custom_queries=None, days=7):
                 continue
             rdom = root_domain(dom)
             if rdom in SKIP_DOMAINS or any(rdom.endswith("." + s) for s in SKIP_DOMAINS):
+                continue
+            if rdom in excluded or dom in excluded:
+                skipped_seen += 1
                 continue
             status = page.get("status")
             if status and int(status) >= 400:
@@ -111,7 +144,7 @@ def main(custom_queries=None, days=7):
     }
     with open("discovered_candidates.json", "w", encoding="utf-8") as f:
         json.dump(out, f, indent=2, ensure_ascii=False)
-    print(f"Discovered {len(by_domain)} unique candidate root domains, {len(out['ip_clusters'])} shared-IP groups.")
+    print(f"Discovered {len(by_domain)} NEW unique candidate root domains (skipped {skipped_seen} already-seen/submitted), {len(out['ip_clusters'])} shared-IP groups.")
     for c in list(by_domain.values())[:25]:
         print(f" - {c['root_domain']:30s} | IP={c['ip']:15s} | {c['asn']:8s} | {c['title'][:65]}")
 

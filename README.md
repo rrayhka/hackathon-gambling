@@ -94,6 +94,7 @@ Hasil situs yang masih LIVE 200 tersimpan otomatis di `live_from_file.json`.
 | `run` | Proses 1 atau beberapa domain spesifik yang kamu temukan sendiri | `.\judol run situs1.com situs2.xyz` |
 | `set-team` | Sinkronkan ulang `TEAM_NAME` & `TEAM_CONTACT` dari `.env` ke semua dossier | `.\judol set-team` |
 | `add-ticket` | Tambahkan nomor tiket resmi (`ref_id`) setelah lapor Komdigi / abuse (+3 poin) | `.\judol add-ticket power138login.com --type ACT_ADUAN --ref-id "KOMDIGI-12345"` |
+| `reset-seen` | Hapus cache domain yang pernah dicek (`seen_domains.json`) | `.\judol reset-seen` |
 | `verify` | Audit ulang seluruh checklist playbook & hitung estimasi skor | `.\judol verify` |
 
 ---

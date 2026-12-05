@@ -1,6 +1,10 @@
 import json
 import re
+from pathlib import Path
 import requests
+
+seen_p = Path("seen_domains.json")
+seen_set = set(json.loads(seen_p.read_text(encoding="utf-8"))) if seen_p.exists() else set()
 
 data = json.load(open("discovered_candidates.json", encoding="utf-8"))
 hdr = {
@@ -9,6 +13,8 @@ hdr = {
 picks = []
 for c in data["candidates"]:
     d = c["root_domain"]
+    if d in seen_set:
+        continue
     if re.search(
         r"(slot|toto|togel|bet|88|138|168|77|99|4d|play|rtp|gacor|live|kurir89|pajak|garuda|dewa|zia|power|hoki|jitu|win|cuan|jp|indo)",
         d,
@@ -16,10 +22,11 @@ for c in data["candidates"]:
         if not d.endswith((".dev", ".br", ".gov", ".edu", ".ac.id")):
             picks.append(c)
 
-print(f"Dedicated judol candidates: {len(picks)}")
+print(f"NEW dedicated judol candidates to probe: {len(picks)}")
 live_scored = []
 for c in picks[:25]:
     d = c["root_domain"]
+    seen_set.add(d)
     try:
         r = requests.get(f"https://{d}/", headers=hdr, timeout=8, allow_redirects=True)
         txt = r.text.lower()
@@ -53,4 +60,5 @@ for c in picks[:25]:
 live_scored.sort(key=lambda x: x["probe_score"], reverse=True)
 with open("top_live_candidates.json", "w", encoding="utf-8") as f:
     json.dump(live_scored, f, indent=2, ensure_ascii=False)
-print(f"\nSaved {len(live_scored)} live high-signal candidates to top_live_candidates.json")
+seen_p.write_text(json.dumps(sorted(seen_set), indent=2), encoding="utf-8")
+print(f"\nSaved {len(live_scored)} live high-signal candidates to top_live_candidates.json (total seen cache: {len(seen_set)})")

@@ -221,13 +221,43 @@ def cmd_hunt(args):
     print("=== [TAHAP 3/3] SELESAI! File siap upload ada di folder submissions/<domain>/ ===")
 
 
+def _load_submitted_and_clusters() -> set:
+    known = set()
+    sub_root = ROOT / "submissions"
+    if not sub_root.exists():
+        return known
+    for p in sub_root.iterdir():
+        if p.is_dir():
+            known.add(p.name.lower())
+            c_p = p / "claims.json"
+            if c_p.exists():
+                try:
+                    c_obj = json.loads(c_p.read_text(encoding="utf-8"))
+                    if c_obj.get("seed_domain"):
+                        known.add(c_obj["seed_domain"].lower())
+                    for cd in c_obj.get("cluster_claim", []):
+                        known.add(cd.lower())
+                except Exception:
+                    pass
+    return known
+
+
+def cmd_reset_seen(_args):
+    seen_p = ROOT / "seen_domains.json"
+    if seen_p.exists():
+        seen_p.unlink()
+        print("Cache seen_domains.json berhasil dihapus. (Domain yang sudah ada di submissions/ tetap otomatis di-skip.)")
+    else:
+        print("seen_domains.json belum ada.")
+
+
 def cmd_auto(args):
     top_p = ROOT / "top_live_candidates.json"
     if not top_p.exists():
         print("top_live_candidates.json belum ada. Jalankan dulu: python judol_cli.py discover")
         sys.exit(1)
     cands = json.loads(top_p.read_text(encoding="utf-8"))
-    existing = {p.name for p in (ROOT / "submissions").iterdir() if p.is_dir()} if (ROOT / "submissions").exists() else set()
+    existing = _load_submitted_and_clusters()
     picked = []
     for c in cands:
         d = c["root_domain"]
@@ -391,6 +421,9 @@ def main():
     p_tick.add_argument("--type", choices=["ACT_ADUAN", "ACT_TICKET", "ACT_ACK"], required=True, help="Jenis item tindakan")
     p_tick.add_argument("--ref-id", required=True, help="Nomor tiket / aduan resmi")
     p_tick.set_defaults(func=cmd_add_ticket)
+
+    p_reset = sub.add_parser("reset-seen", help="Hapus cache seen_domains.json agar domain yang dulu gagal bisa dicoba lagi")
+    p_reset.set_defaults(func=cmd_reset_seen)
 
     p_ver = sub.add_parser("verify", help="Verifikasi checklist playbook & hitung estimasi skor semua dossier")
     p_ver.set_defaults(func=cmd_verify)
