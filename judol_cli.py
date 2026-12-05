@@ -371,9 +371,9 @@ def cmd_set_team(args):
     print(f"Selesai memperbarui team='{args.team}', contact='{args.contact}' pada {count} dossier.")
 
 
-def cmd_login(_args):
+def cmd_login(args):
     from submitter import interactive_login
-    interactive_login()
+    interactive_login(browser=args.browser, profile_dir=args.profile, cdp_url=args.cdp)
 
 
 def cmd_submit(args):
@@ -386,7 +386,15 @@ def cmd_submit(args):
     if not doms:
         print("Belum ada dossier di submissions/. Jalankan dulu: .\\judol hunt --count 5")
         return
-    submit_queue(doms, force=args.force, headless=args.headless, dry_run=args.dry_run)
+    submit_queue(
+        doms,
+        force=args.force,
+        headless=args.headless,
+        dry_run=args.dry_run,
+        browser=args.browser,
+        profile_dir=args.profile,
+        cdp_url=args.cdp,
+    )
 
 
 def cmd_verify(_args):
@@ -506,11 +514,17 @@ def main():
     p_reset = sub.add_parser("reset-seen", help="Hapus cache seen_domains.json agar domain yang dulu gagal bisa dicoba lagi")
     p_reset.set_defaults(func=cmd_reset_seen)
 
-    p_login = sub.add_parser("login", help="Buka Chrome (Playwright) untuk login 1x ke imphnen.dev (sesi tersimpan lokal)")
+    p_login = sub.add_parser("login", help="Buka Brave/Chrome untuk cek/login ke imphnen.dev")
+    p_login.add_argument("--browser", choices=["brave", "chrome"], default="brave", help="Browser (default: brave profil Default)")
+    p_login.add_argument("--profile", default="Default", help="Nama folder profil Brave (default: Default)")
+    p_login.add_argument("--cdp", default="", help="URL CDP jika browser sudah terbuka (misal: http://localhost:9222)")
     p_login.set_defaults(func=cmd_login)
 
-    p_sub = sub.add_parser("submit", help="Auto-upload semua/spesifik dossier ke imphnen.dev dengan retry 502/504 & jeda 5 menit")
+    p_sub = sub.add_parser("submit", help="Auto-upload dossier ke imphnen.dev (default pakai Brave profil Default yang sudah login)")
     p_sub.add_argument("domains", nargs="*", help="Domain spesifik (kosongkan untuk submit semua di submissions/ urut poin tertinggi)")
+    p_sub.add_argument("--browser", choices=["brave", "chrome"], default="brave", help="Browser (default: brave)")
+    p_sub.add_argument("--profile", default="Default", help="Nama folder profil Brave (default: Default)")
+    p_sub.add_argument("--cdp", default="", help="URL CDP jika Brave sudah terbuka dengan --remote-debugging-port=9222")
     p_sub.add_argument("--force", action="store_true", help="Tetap kirim walaupun sudah tercatat di submitted_domains.json (untuk update)")
     p_sub.add_argument("--headless", action="store_true", help="Jalankan browser tanpa jendela terlihat")
     p_sub.add_argument("--dry-run", action="store_true", help="Hanya upload file & cek preview tanpa klik tombol Kirim")

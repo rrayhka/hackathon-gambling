@@ -6,6 +6,7 @@ Playwright Auto-Submitter untuk Hackathon 303 (imphnen.dev/hackaton-anti-judol/s
 - Tidak melewati CAPTCHA atau rate limit; jika perlu login/verifikasi, berhenti dan tunggu user.
 """
 import json
+import os
 import re
 import time
 from pathlib import Path
@@ -15,6 +16,64 @@ from playwright.sync_api import sync_playwright, TimeoutError as PWTimeout
 SUBMIT_URL = "https://imphnen.dev/hackaton-anti-judol/submit"
 PROFILE_DIR = Path(".imphnen-profile")
 SUBMITTED_FILE = Path("submitted_domains.json")
+
+
+def find_brave_exe() -> str:
+    candidates = [
+        Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "BraveSoftware/Brave-Browser/Application/brave.exe",
+        Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "BraveSoftware/Brave-Browser/Application/brave.exe",
+        Path(os.environ.get("LOCALAPPDATA", "")) / "BraveSoftware/Brave-Browser/Application/brave.exe",
+    ]
+    for p in candidates:
+        if p.exists():
+            return str(p)
+    return ""
+
+
+def find_brave_user_data() -> str:
+    p = Path(os.environ.get("LOCALAPPDATA", "")) / "BraveSoftware/Brave-Browser/User Data"
+    return str(p) if p.exists() else ""
+
+
+def open_browser_context(p, browser: str = "brave", profile_dir: str = "Default", cdp_url: str = "", headless: bool = False):
+    """Buka Brave (default profile yang sudah login), Chrome, atau attach via CDP."""
+    if cdp_url:
+        print(f"[*] Menyambung ke browser aktif via CDP: {cdp_url}")
+        b = p.chromium.connect_over_cdp(cdp_url)
+        ctx = b.contexts[0] if b.contexts else b.new_context()
+        return ctx, True  # is_cdp=True (jangan close browser user)
+
+    if browser == "brave":
+        exe = find_brave_exe()
+        ud = find_brave_user_data()
+        if not exe or not ud:
+            raise RuntimeError("Brave Browser atau folder User Data tidak ditemukan. Pakai --browser chrome atau --cdp.")
+        print(f"[*] Membuka Brave Browser dengan profil '{profile_dir}' ({ud})...")
+        print("    (Pastikan semua jendela Brave sudah ditutup dulu agar profil tidak terkunci!)")
+        try:
+            ctx = p.chromium.launch_persistent_context(
+                ud,
+                executable_path=exe,
+                headless=headless,
+                viewport={"width": 1366, "height": 860},
+                args=[f"--profile-directory={profile_dir}"],
+            )
+            return ctx, False
+        except Exception as e:
+            raise RuntimeError(
+                f"Gagal membuka profil Brave (kemungkinan Brave masih terbuka). "
+                f"Tutup semua jendela Brave lalu coba lagi! Detail: {str(e)[:120]}"
+            ) from e
+
+    # Fallback: Chrome dengan profil lokal .imphnen-profile/
+    PROFILE_DIR.mkdir(exist_ok=True)
+    ctx = p.chromium.launch_persistent_context(
+        str(PROFILE_DIR.resolve()),
+        channel="chrome",
+        headless=headless,
+        viewport={"width": 1366, "height": 860},
+    )
+    return ctx, False
 
 
 def load_submitted() -> set:
@@ -75,29 +134,21 @@ def wait_cooldown_if_any(page):
         time.sleep(2)
 
 
-def interactive_login():
-    """Buka Chrome dengan profil persisten agar user login manual 1x."""
-    PROFILE_DIR.mkdir(exist_ok=True)
-    print(f"[*] Membuka Chrome ({SUBMIT_URL})...")
-    print("[*] Silakan login ke akun IMPHNEN kamu di jendela browser yang terbuka.")
-    print("[*] Setelah halaman Submit tampil normal (sudah login), kembali ke terminal ini lalu tekan ENTER.")
+def interactive_login(browser: str = "brave", profile_dir: str = "Default", cdp_url: str = ""):
+    """Buka browser (default Brave profil Default) agar user cek/login 1x."""
+    print(f"[*] Membuka {browser} ({SUBMIT_URL})...")
     with sync_playwright() as p:
-        ctx = p.chromium.launch_persistent_context(
-            str(PROFILE_DIR.resolve()),
-            channel="chrome",
-            headless=False,
-            viewport={"width": 1366, "height": 860},
-        )
+        ctx, is_cdp = open_browser_context(p, browser=browser, profile_dir=profile_dir, cdp_url=cdp_url, headless=False)
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
         goto_with_gateway_retry(page, SUBMIT_URL)
-        input("\n>>> Tekan ENTER di sini setelah kamu selesai login di browser... ")
-        ctx.close()
-    print("[+] Sesi login tersimpan di .imphnen-profile/. Sekarang kamu bisa jalankan: .\\judol submit")
+        input("\n>>> Pastikan halaman Submit tampil (sudah login), lalu tekan ENTER di sini... ")
+        if not is_cdp:
+            ctx.close()
+    print("[+] Selesai! Sekarang jalankan: .\\judol submit")
 
 
-def submit_queue(domains: list, force: bool = False, headless: bool = False, dry_run: bool = False):
+def submit_queue(domains: list, force: bool = False, headless: bool = False, dry_run: bool = False, browser: str = "brave", profile_dir: str = "Default", cdp_url: str = ""):
     """Upload claims.json + dossier PDF satu per satu dengan auto-retry gateway & jeda 5 menit."""
-    PROFILE_DIR.mkdir(exist_ok=True)
     submitted = load_submitted()
     queue = []
     for d in domains:
@@ -118,12 +169,7 @@ def submit_queue(domains: list, force: bool = False, headless: bool = False, dry
 
     print(f"[*] Memulai antrean auto-submit ({len(queue)} domain): {', '.join(x[0] for x in queue)}")
     with sync_playwright() as p:
-        ctx = p.chromium.launch_persistent_context(
-            str(PROFILE_DIR.resolve()),
-            channel="chrome",
-            headless=headless,
-            viewport={"width": 1366, "height": 860},
-        )
+        ctx, is_cdp = open_browser_context(p, browser=browser, profile_dir=profile_dir, cdp_url=cdp_url, headless=headless)
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
 
         for idx, (dom, c_path, p_path) in enumerate(queue, 1):
@@ -225,5 +271,6 @@ def submit_queue(domains: list, force: bool = False, headless: bool = False, dry
             else:
                 print(f"  [!] Belum terkonfirmasi masuk untuk {dom}. Cek jendela browser atau jalankan ulang.")
 
-        ctx.close()
+        if not is_cdp:
+            ctx.close()
     print("\n[+] Antrean submit selesai!")
