@@ -48,12 +48,17 @@ def search_urlscan(query: str, size: int = 40):
         print(f"[warn] urlscan err for {query}: {e}", file=sys.stderr)
     return []
 
-def main():
+def main(custom_queries=None, days=7):
     by_domain = {}
     by_ip = defaultdict(list)
     by_asn = defaultdict(list)
 
-    for q in QUERIES:
+    if custom_queries:
+        queries = [f'page.title:"{q}" AND task.time:>now-{days}d' for q in custom_queries]
+    else:
+        queries = QUERIES
+
+    for q in queries:
         results = search_urlscan(q, size=35)
         for item in results:
             page = item.get("page", {})

@@ -22,13 +22,13 @@ DEFAULT_CONTACT = os.environ.get("TEAM_CONTACT", "khyar075@gmail.com")
 
 
 def cmd_discover(args):
+    import subprocess
     import discover as disc_mod
-    import probe_top as probe_mod  # noqa: F401
     print("[1/2] Mencari kandidat judol aktif via urlscan.io...")
-    disc_mod.main()
+    disc_mod.main(custom_queries=args.query, days=args.days)
     print("[2/2] Probing kandidat live teratas...")
-    # probe_top executes on import, or we can run as subprocess if re-run
-    print("Selesai! Lihat discovered_candidates.json dan top_live_candidates.json.")
+    subprocess.run([sys.executable, "-u", str(ROOT / "tools" / "probe_top.py")], check=False)
+    print("Selesai! Jalankan `.\judol auto --count 5` untuk langsung membuat dossier dari kandidat baru.")
 
 
 def _load_urlscan_index() -> dict:
@@ -211,6 +211,8 @@ def main():
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_disc = sub.add_parser("discover", help="Cari kandidat domain judol aktif baru via urlscan.io")
+    p_disc.add_argument("--query", "-q", nargs="+", help='Kata kunci custom (misal: -q "mahjong ways" "deposit dana" "slot88")')
+    p_disc.add_argument("--days", type=int, default=7, help="Rentang hari terakhir di urlscan.io (default: 7)")
     p_disc.set_defaults(func=cmd_discover)
 
     p_run = sub.add_parser("run", help="Jalankan OSINT + Netra DeepSeek + buat dossier untuk 1+ domain")
