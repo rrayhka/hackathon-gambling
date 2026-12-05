@@ -3,12 +3,44 @@ import sys
 import time
 from collections import defaultdict
 from pathlib import Path
-from urllib.parse import urlparse
 import requests
+
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+}
+
+DEFAULT_TERMS = [
+    'page.title:"slot gacor"',
+    'page.title:"RTP Live"',
+    'page.title:"link alternatif" AND page.title:"slot"',
+    'page.title:"togel" AND page.title:"toto"',
+    'page.title:"deposit qris"',
+    'page.title:"deposit dana"',
+    'page.title:"maxwin"',
+    'page.title:"slot88"',
+    'page.title:"slot777"',
+    'page.title:"bandar togel"',
+    'page.title:"toto macau"',
+    'page.title:"pragmatic play"',
+    'page.title:"mahjong ways"',
+    'page.domain:*slot* AND page.country:ID',
+    'page.domain:*toto* AND page.title:"login"',
+    'page.domain:*togel* AND page.title:"resmi"',
+]
+
+SKIP_DOMAINS = {
+    "google.com", "youtube.com", "facebook.com", "instagram.com", "twitter.com",
+    "x.com", "tiktok.com", "github.com", "linktr.ee", "heylink.me", "blogspot.com",
+    "wordpress.com", "medium.com", "reddit.com", "wikipedia.org", "kompas.com",
+    "detik.com", "cnnindonesia.com", "liputan6.com", "tribunnews.com", "imphnen.dev",
+    "cloudflare.com", "amazonaws.com", "pages.dev", "vercel.app", "netlify.app",
+    "edgeone.dev", "web.app", "firebaseapp.com",
+}
+SKIP_TLDS = (".sch.id", ".ac.id", ".go.id", ".edu", ".gov", ".mil", ".or.id", ".br")
+
 
 def load_excluded_domains() -> set:
     excluded = set()
-    # 1. Domains already in submissions/ + their cluster_claim mirrors
     sub_root = Path("submissions")
     if sub_root.exists():
         for d in sub_root.iterdir():
@@ -24,7 +56,6 @@ def load_excluded_domains() -> set:
                             excluded.add(cd.lower())
                     except Exception:
                         pass
-    # 2. Domains previously seen/probed in seen_domains.json
     seen_p = Path("seen_domains.json")
     if seen_p.exists():
         try:
@@ -33,26 +64,6 @@ def load_excluded_domains() -> set:
             pass
     return excluded
 
-HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-}
-
-QUERIES = [
-    'page.title:"slot gacor" AND task.time:>now-7d',
-    'page.title:"RTP Live" AND task.time:>now-7d',
-    'page.title:"link alternatif" AND page.title:"slot" AND task.time:>now-7d',
-    'page.title:"togel" AND page.title:"toto" AND task.time:>now-7d',
-    'page.title:"deposit qris" AND task.time:>now-7d',
-    'page.title:"maxwin" AND task.time:>now-7d',
-]
-
-SKIP_DOMAINS = {
-    "google.com", "youtube.com", "facebook.com", "instagram.com", "twitter.com",
-    "x.com", "tiktok.com", "github.com", "linktr.ee", "heylink.me", "blogspot.com",
-    "wordpress.com", "medium.com", "reddit.com", "wikipedia.org", "kompas.com",
-    "detik.com", "cnnindonesia.com", "liputan6.com", "tribunnews.com", "imphnen.dev",
-    "cloudflare.com", "amazonaws.com", "pages.dev", "vercel.app", "netlify.app",
-}
 
 def root_domain(host: str) -> str:
     host = (host or "").lower().strip().rstrip(".")
@@ -65,7 +76,8 @@ def root_domain(host: str) -> str:
         return ".".join(parts[-2:])
     return host
 
-def search_urlscan(query: str, size: int = 40):
+
+def search_urlscan(query: str, size: int = 100):
     url = "https://urlscan.io/api/v1/search/"
     try:
         r = requests.get(url, params={"q": query, "size": size}, headers=HEADERS, timeout=20)
@@ -76,20 +88,20 @@ def search_urlscan(query: str, size: int = 40):
         print(f"[warn] urlscan err for {query}: {e}", file=sys.stderr)
     return []
 
+
 def main(custom_queries=None, days=7):
     by_domain = {}
     by_ip = defaultdict(list)
-    by_asn = defaultdict(list)
 
     if custom_queries:
         queries = [f'page.title:"{q}" AND task.time:>now-{days}d' for q in custom_queries]
     else:
-        queries = QUERIES
+        queries = [f"{t} AND task.time:>now-{days}d" for t in DEFAULT_TERMS]
 
     excluded = load_excluded_domains()
     skipped_seen = 0
     for q in queries:
-        results = search_urlscan(q, size=50)
+        results = search_urlscan(q, size=100)
         for item in results:
             page = item.get("page", {})
             task = item.get("task", {})
@@ -97,7 +109,7 @@ def main(custom_queries=None, days=7):
             if not dom or ":" in dom:
                 continue
             rdom = root_domain(dom)
-            if rdom in SKIP_DOMAINS or any(rdom.endswith("." + s) for s in SKIP_DOMAINS):
+            if rdom in SKIP_DOMAINS or any(rdom.endswith("." + s) for s in SKIP_DOMAINS) or rdom.endswith(SKIP_TLDS):
                 continue
             if rdom in excluded or dom in excluded:
                 skipped_seen += 1
@@ -106,6 +118,8 @@ def main(custom_queries=None, days=7):
             if status and int(status) >= 400:
                 continue
             title = (page.get("title") or "").strip()
+            if "malaysia" in title.lower():
+                continue
             ip = page.get("ip") or ""
             asn = page.get("asn") or ""
             asnname = page.get("asnname") or ""
@@ -133,9 +147,7 @@ def main(custom_queries=None, days=7):
                 by_domain[rdom] = entry
                 if ip:
                     by_ip[ip].append(rdom)
-                if asn:
-                    by_asn[asn].append(rdom)
-        time.sleep(0.6)
+        time.sleep(0.35)
 
     out = {
         "total_unique_roots": len(by_domain),
@@ -145,8 +157,9 @@ def main(custom_queries=None, days=7):
     with open("discovered_candidates.json", "w", encoding="utf-8") as f:
         json.dump(out, f, indent=2, ensure_ascii=False)
     print(f"Discovered {len(by_domain)} NEW unique candidate root domains (skipped {skipped_seen} already-seen/submitted), {len(out['ip_clusters'])} shared-IP groups.")
-    for c in list(by_domain.values())[:25]:
-        print(f" - {c['root_domain']:30s} | IP={c['ip']:15s} | {c['asn']:8s} | {c['title'][:65]}")
+    for c in list(by_domain.values())[:20]:
+        print(f" - {c['root_domain']:30s} | IP={c['ip']:15s} | {c['asn']:8s} | {c['title'][:60]}")
+
 
 if __name__ == "__main__":
     main()
