@@ -93,6 +93,7 @@ Hasil situs yang masih LIVE 200 tersimpan otomatis di `live_from_file.json`.
 | `auto` | Proses `N` kandidat terbaik dari `top_live_candidates.json` yang belum disubmit | `.\judol auto --count 3` |
 | `run` | Proses 1 atau beberapa domain spesifik yang kamu temukan sendiri | `.\judol run situs1.com situs2.xyz` |
 | `set-team` | Sinkronkan ulang `TEAM_NAME` & `TEAM_CONTACT` dari `.env` ke semua dossier | `.\judol set-team` |
+| `revalidate` | **Ambil ulang OSINT + sinyal klaster per domain, lalu rebuild** (menyegarkan `found_at` dan memperkuat bukti klaster) | `.\judol revalidate` atau `.\judol revalidate domain.com` |
 | `report` | Buka `aduankonten.id` + auto-copy teks laporan ke clipboard -> simpan `ref_id` ke PDF (+3 poin) | `.\judol report power138login.com` |
 | `add-ticket` | Tambahkan nomor tiket resmi (`ref_id`) ke `claims.json` & Halaman 9 PDF (+3 poin) | `.\judol add-ticket power138login.com --type ACT_ADUAN --ref-id "KOMDIGI-12345"` |
 | `login` | Buka Chrome (Playwright) untuk login 1x ke `imphnen.dev` (sesi tersimpan lokal) | `.\judol login` |
@@ -140,6 +141,14 @@ Jika ingin upload manual: buka folder `submissions/<seed_domain>/`, unggah `clai
 
 ## 6. Strategi Skor Maksimal
 
+> **Aturan klaim sekarang ditegakkan ketat.** Generator hanya mengeluarkan item yang memenuhi definisi `CONTEXT.md`:
+> `ADS_AUDIT` butuh ≥3 komponen pelacak (GA/GTM/Pixel/Affiliate/Sponsored), `ADS_REDIRECT` butuh hop keluar domain
+> atau parameter iklan, `ADS_NETWORK` butuh AdSense/ad-network nyata, `LEGAL_INCONSISTENT` butuh pernyataan lisensi
+> eksplisit, dan `KLASTER_SIG2`/`KLASTER_3` butuh ≥2 kelas sinyal yang benar-benar cocok di **domain klaster**
+> (favicon mmh3, ID pelacak, NS pair, IP origin, APK, pola seri). `PAY_*` hanya diklaim bila halaman deposit publik
+> benar-benar memampang bank/e-wallet/QRIS NMID/VA (NIK, email, nomor HP non-rekening diredaksi otomatis). Jalankan `.\judol verify` — ia kini juga memeriksa
+> umur `found_at` ≤24 jam, tidak ada pesan error Netra di PDF, dan jumlah/kode klaim.
+
 - **Kejar Pelapor Pertama:** Gunakan `--days 1` atau `--days 2` dan variasi kata kunci unik (`"slot777"`, `"pg soft"`, `"toto macau"`, `"gates of olympus"`, `"deposit pulsa"`, `"sbobet"`, `"slot gacor hari ini"`) agar menemukan klaster baru yang belum dilaporkan tim lain (poin 100%, bukan kredit konfirmasi 10%).
 - **Beda Operator/Klaster:** Jangan submit subdomain dari domain yang sudah disubmit (misal `a.situs.com` lalu `b.situs.com`) karena dihitung 0.
 - **Jangan Overclaim:** Skrip ini hanya mengklaim `item_code` yang benar-benar ada bukti teksnya di halaman PDF terkait untuk menghindari penalti `-2 poin` saat audit panitia.
@@ -151,6 +160,7 @@ Jika ingin upload manual: buka folder `submissions/<seed_domain>/`, unggah `clai
 | Masalah | Penyebab & Solusi |
 |---|---|
 | `.\judol` tidak dikenali di PowerShell | Pastikan kamu berada di folder repo, atau jalankan `python judol_cli.py ...` |
+| Login Google ditolak: "This browser or app may not be secure" | Sudah diperbaiki: Chrome dijalankan normal lalu Playwright attach via CDP (`--remote-debugging-port`), bukan lewat flag otomasi. Ulangi `.\judol login --browser chrome`, login di jendela Chrome yang muncul, lalu ENTER. |
 | `NETRA_API_KEY tidak ditemukan` | Cek file `.env`, pastikan format `NETRA_API_KEY=sk-...` tanpa spasi berlebih |
 | `HTTP 429` dari Netra API | Batas laju Netra adalah 30 request/menit; tunggu 1 menit lalu jalankan ulang |
 | `Semua kandidat sudah diproses` | Jalankan `.\judol hunt -q "kata kunci baru" --days 3` untuk cari domain baru |

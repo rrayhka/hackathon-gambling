@@ -9,6 +9,7 @@ import struct
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
 
@@ -17,16 +18,19 @@ import requests
 from bs4 import BeautifulSoup
 from PIL import Image, ImageDraw, ImageFont
 
+from payment_scan import pick_payment_url, scan_payment
+
 WIB = datetime.timezone(datetime.timedelta(hours=7))
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
     "Accept-Language": "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7",
 }
 CHROME_PATH = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+ROOT = Path(__file__).resolve().parent.parent
 
 
 def load_env():
-    env_path = Path(".env")
+    env_path = Path(os.environ.get("JUDOL_ENV", str(ROOT / ".env")))
     if env_path.exists():
         for line in env_path.read_text(encoding="utf-8").splitlines():
             if "=" in line and not line.strip().startswith("#"):
@@ -84,6 +88,53 @@ def clean_domain(d: str) -> str:
     if d.startswith("www."):
         d = d[4:]
     return d.rstrip(".")
+
+
+def registrable_domain(host: str) -> str:
+    """Return the registrable root (handles co.id / ac.id style suffixes)."""
+    host = clean_domain(host)
+    parts = host.split(".")
+    if len(parts) >= 3 and parts[-2] in {"co", "or", "ac", "go", "web", "sch", "my", "biz"} and len(parts[-1]) == 2:
+        return ".".join(parts[-3:])
+    if len(parts) >= 2:
+        return ".".join(parts[-2:])
+    return host
+
+
+def same_site_family(host_a: str, host_b: str) -> bool:
+    """True when host_a is host_b or a subdomain of the same registrable root."""
+    a, b = registrable_domain(host_a), registrable_domain(host_b)
+    return bool(a) and a == b
+
+
+AD_NETWORK_PATTERNS = {
+    "Google AdSense": r"\bca-pub-\d{10,20}\b",
+    "Google Ad Manager/DoubleClick": r"doubleclick\.net|googlesyndication\.com|adservice\.google\.",
+    "Taboola": r"taboola\.com|tbcdn\.cn",
+    "Outbrain": r"outbrain\.com",
+    "PropellerAds": r"propellerads|propeller\.pub",
+    "Adsterra": r"adsterra\.com",
+    "PopAds": r"popads\.net",
+    "HilltopAds": r"hilltopads\.net",
+    "ExoClick": r"exoclick\.com",
+    "Adcash": r"adcash\.com",
+    "MGID": r"mgid\.com",
+    "Revcontent": r"revcontent\.com",
+    "Media.net": r"media\.net",
+    "Ezoic": r"ezoic\.net",
+    "Criteo": r"criteo\.(com|net)",
+}
+
+# Signals that actually link a cluster member back to the seed domain.
+CLUSTER_SIGNAL_CLASSES = (
+    "favicon",
+    "tracker",
+    "ns",
+    "ip",
+    "cert",
+    "apk",
+    "pola seri",
+)
 
 
 def query_dns(domain: str) -> dict:
@@ -203,15 +254,20 @@ def fetch_favicon_hash(base_url: str, html: str) -> dict:
     candidates = []
     if html:
         soup = BeautifulSoup(html, "html.parser")
-        for link in soup.find_all("link", rel=lambda x: x and "icon" in " ".join(x).lower()):
-            href = link.get("href")
-            if href:
-                candidates.append(urljoin(base_url, href))
+        for link in soup.find_all("link"):
+            rel = link.get("rel") or []
+            if isinstance(rel, str):
+                rel = [rel]
+            if any("icon" in str(v).lower() for v in rel):
+                href = link.get("href")
+                if href and not href.startswith("data:"):
+                    candidates.append(urljoin(base_url, href))
     candidates.append(urljoin(base_url, "/favicon.ico"))
     for c in candidates:
         try:
             r = requests.get(c, headers=HEADERS, timeout=10)
-            if r.status_code == 200 and len(r.content) > 20:
+            ctype = (r.headers.get("content-type") or "").lower()
+            if r.status_code == 200 and len(r.content) > 100 and "text/html" not in ctype:
                 return {"url": c, "size": len(r.content), "mmh3": shodan_favicon_hash(r.content)}
         except Exception:
             continue
@@ -264,13 +320,38 @@ def analyze_html(html: str, base_url: str) -> dict:
         if re.search(pat, html_lower):
             fp_signals.append(name)
 
-    # Legal claims
-    legal_terms = [
-        "pagcor", "bmm testlabs", "bmm", "mga", "malta gaming", "curacao",
-        "gaming labs", "gli", "itech labs", "18+", "responsible gaming",
-        "syarat & ketentuan", "syarat dan ketentuan", "terms", "lisensi resmi", "berlisensi",
+    # Legal claims — word-boundary matching (bare "gli"/"mga" substrings produce
+    # false positives inside unrelated words and file hashes).
+    legal_patterns = [
+        ("pagcor", r"\bpagcor\b"),
+        ("bmm testlabs", r"\bbmm\s+testlabs\b"),
+        ("bmm", r"\bbmm\b"),
+        ("mga", r"\bmga\b"),
+        ("malta gaming", r"\bmalta gaming\b"),
+        ("curacao", r"\bcuracao\b"),
+        ("gaming labs", r"\bgaming labs\b"),
+        ("gli", r"\bgli\b"),
+        ("itech labs", r"\bitech labs\b"),
+        ("18+", r"18\s*\+"),
+        ("responsible gaming", r"responsible gaming"),
+        ("syarat & ketentuan", r"syarat\s*(?:&|dan)\s*ketentuan"),
+        ("terms of service", r"\bterms\s+(?:of service|of use|& conditions)\b"),
+        ("lisensi resmi", r"lisensi resmi"),
+        ("berlisensi", r"\bberlisensi\b"),
     ]
-    found_legal = [t for t in legal_terms if t in text_lower or t in html_lower]
+    found_legal = [name for name, pat in legal_patterns if re.search(pat, text_lower) or re.search(pat, html_lower)]
+
+    # A license *claim* needs a regulator marker next to a licensing word, not just
+    # the regulator name appearing anywhere on the page.
+    license_markers = r"(?:pagcor|malta gaming|mga|curacao|bmm|itech labs|gaming labs|\bgli\b)"
+    license_words = r"(?:licen[cs]e|lisensi|berlisensi|regulated|certifi\w*|approved)"
+    legal_license_context = bool(
+        re.search(
+            license_markers + r"[^.\n]{0,140}" + license_words
+            + "|" + license_words + r"[^.\n]{0,140}" + license_markers,
+            text_lower,
+        )
+    )
 
     # Trackers & Ads
     ga4 = sorted(set(re.findall(r"\bG-[A-Z0-9]{6,12}\b", html or "")))
@@ -280,14 +361,16 @@ def analyze_html(html: str, base_url: str) -> dict:
     fb_pixel = sorted(set(re.findall(r"fbq\(\s*['\"]init['\"]\s*,\s*['\"](\d{8,20})['\"]", html or "")))
     livechat = sorted(set(re.findall(r"(?:tawk\.to|livechatinc\.com|lc\.chat|direct\.lc\.chat|crisp\.chat|t\.me/[A-Za-z0-9_]+|wa\.me/\d+|api\.whatsapp\.com/send\?phone=\d+)", html or "", re.I)))
     affiliates = sorted(set(re.findall(r"https?://[^\s'\"<>]+(?:ref=|referral=|aff=|register\?)", html or "", re.I)))[:10]
+    ad_networks = sorted({name for name, pat in AD_NETWORK_PATTERNS.items() if re.search(pat, html_lower)})
+    sponsored = bool(re.search(r"\bsponsored\b|\badvertorial\b|\badslot\b", text_lower))
 
     # APK / Play Store
     apk_links = sorted(set(re.findall(r"https?://[^\s'\"<>]+\.apk(?:\?[^\s'\"<>]*)?", html or "", re.I)))
     play_links = sorted(set(re.findall(r"https?://play\.google\.com/store/apps/details\?id=[A-Za-z0-9._]+", html or "", re.I)))
 
     # External / mirror / alt links
-    amp_links = [l.get("href") for l in soup.find_all("link", rel=lambda x: x and "amphtml" in " ".join(x).lower()) if l.get("href")]
-    canonical = [l.get("href") for l in soup.find_all("link", rel=lambda x: x and "canonical" in " ".join(x).lower()) if l.get("href")]
+    amp_links = [l.get("href") for l in soup.find_all("link") if l.get("href") and any("amphtml" in str(v).lower() for v in ([l.get("rel")] if isinstance(l.get("rel"), str) else (l.get("rel") or [])))]
+    canonical = [l.get("href") for l in soup.find_all("link") if l.get("href") and any("canonical" in str(v).lower() for v in ([l.get("rel")] if isinstance(l.get("rel"), str) else (l.get("rel") or [])))]
     ext_links = []
     alt_links = []
     base_dom = clean_domain(base_url)
@@ -296,10 +379,13 @@ def analyze_html(html: str, base_url: str) -> dict:
         if not href.startswith("http"):
             continue
         hdom = clean_domain(href)
+        # A subdomain of the seed is not a "mirror" — require a different root.
+        if same_site_family(hdom, base_dom):
+            continue
         atxt = a.get_text(" ", strip=True).lower()
         if any(k in atxt or k in href.lower() for k in ["link alternatif", "alternatif", "daftar", "login", "heylink", "linktr.ee", "rtp", "mirror"]):
             alt_links.append({"text": a.get_text(" ", strip=True)[:60], "url": href, "domain": hdom})
-        if hdom and hdom != base_dom:
+        if hdom:
             ext_links.append(hdom)
 
     # Public payment mentions
@@ -314,6 +400,7 @@ def analyze_html(html: str, base_url: str) -> dict:
         "keywords": found_kw,
         "fingerprint": fp_signals,
         "legal_claims": found_legal,
+        "legal_license_context": legal_license_context,
         "trackers": {
             "ga4": ga4,
             "ua": ua,
@@ -323,6 +410,8 @@ def analyze_html(html: str, base_url: str) -> dict:
             "livechat_contacts": livechat[:15],
             "affiliate_links": affiliates,
         },
+        "ad_networks": ad_networks,
+        "sponsored": sponsored,
         "apk_links": apk_links[:10],
         "play_store_links": play_links[:10],
         "amp_links": amp_links[:5],
@@ -361,9 +450,16 @@ def extract_brand_token(domain: str, title: str = "") -> str:
         return stem_clean
     return stem
 
-def query_urlscan_cluster(domain: str, ip: str = "", asn: str = "", title: str = "", fav_hash=None) -> dict:
-    """Find genuinely related operator domains via urlscan.io (NO shared CDN IPs, NO .sch.id/.go.id/.ac.id)."""
+def query_urlscan_cluster(domain: str, ip: str = "", asn: str = "", title: str = "", fav_hash=None, previous: dict = None) -> dict:
+    """Find genuinely related operator domains via urlscan.io (NO shared CDN IPs, NO .sch.id/.go.id/.ac.id).
+
+    Domains verified in an earlier pass are merged back in, so a urlscan rate limit
+    (429, 100 queries/hour anonymous) never destroys existing cluster evidence.
+    """
     related = {}
+    for d, info in (previous or {}).items():
+        if d and d != domain:
+            related[d] = info if isinstance(info, dict) else {"domain": d}
     brand = extract_brand_token(domain, title)
     queries = [(f"page.domain:{domain}", "Exact Domain Archive")]
     if len(brand) >= 6 and brand not in GENERIC_WORDS:
@@ -377,6 +473,9 @@ def query_urlscan_cluster(domain: str, ip: str = "", asn: str = "", title: str =
     for q, reason in queries:
         try:
             r = requests.get("https://urlscan.io/api/v1/search/", params={"q": q, "size": 30}, headers=HEADERS, timeout=15)
+            if r.status_code == 429:
+                print("    [!] urlscan.io rate limit (429, 100 query/jam anonim); klaster lama dipertahankan.")
+                continue
             if r.status_code == 200:
                 for it in r.json().get("results", []):
                     p = it.get("page", {})
@@ -484,12 +583,20 @@ def download_urlscan_screenshot(screenshot_url: str, out_path: Path, domain: str
     return False
 
 
-def call_netra_deepseek(evidence_summary: dict) -> str:
-    """Call Netra DeepSeek API to analyze collected OSINT evidence (required for ai_used & API log)."""
+NETRA_RETRY_STATUSES = {429, 500, 502, 503, 504, 520, 522, 524}
+
+
+def call_netra_deepseek(evidence_summary: dict, attempts: int = 5) -> tuple[str, str]:
+    """Call Netra DeepSeek and retry transient capacity/gateway failures.
+
+    Returns (analysis_text, status) where status is one of:
+    "ok", "no_key", "auth_error", "failed".
+    Never returns an error string as if it were analysis.
+    """
     load_env()
     key = os.environ.get("NETRA_API_KEY", "")
     if not key:
-        return "Netra API key tidak ditemukan di .env."
+        return "", "no_key"
     prompt = (
         "Kamu adalah analis OSINT untuk Hackathon 303 (pemberantasan situs judi online ilegal di Indonesia). "
         "Berdasarkan data OSINT publik berikut (JSON), buat ringkasan analisis forensik yang objektif, padat, dan akurat dalam Bahasa Indonesia (maksimal 220 kata) mencakup:\n"
@@ -500,26 +607,248 @@ def call_netra_deepseek(evidence_summary: dict) -> str:
         "DATA OSINT:\n"
         + json.dumps(evidence_summary, ensure_ascii=False)[:6000]
     )
+    last_error = ""
+    for attempt in range(1, attempts + 1):
+        try:
+            r = requests.post(
+                "https://api.netraruntime.com/v1/chat/completions",
+                headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                json={
+                    "model": "deepseek/deepseek-v4.1-flash:uncensored",
+                    "messages": [{"role": "user", "content": prompt}],
+                    "max_tokens": 500,
+                    "temperature": 0.2,
+                },
+                timeout=60,
+            )
+            if r.status_code == 200:
+                txt = (r.json().get("choices") or [{}])[0].get("message", {}).get("content", "").strip()
+                if txt:
+                    print(f"    -> Netra DeepSeek OK (percobaan {attempt}/{attempts}, {len(txt)} char)")
+                    return txt, "ok"
+                last_error = "empty response"
+            elif r.status_code in (401, 403):
+                print(f"    -> Netra auth gagal (HTTP {r.status_code}); cek NETRA_API_KEY.")
+                return "", "auth_error"
+            elif r.status_code in NETRA_RETRY_STATUSES:
+                last_error = f"HTTP {r.status_code}"
+            else:
+                last_error = f"HTTP {r.status_code}"
+                break
+        except Exception as e:
+            last_error = str(e)[:120]
+        if attempt < attempts:
+            wait = min(5 * (2 ** (attempt - 1)), 45)
+            print(f"    -> Netra {last_error} (percobaan {attempt}/{attempts}), tunggu {wait}s...")
+            time.sleep(wait)
+    print(f"    -> Netra gagal setelah {attempts} percobaan ({last_error}). Pakai ringkasan lokal.")
+    return "", "failed"
+
+
+def local_method_summary(ai_input: dict) -> str:
+    """Deterministic, non-AI summary so a failed API call never leaks into the PDF."""
+    kw = ai_input.get("keywords", {}) or {}
+    top_kw = ", ".join(list(kw.keys())[:10]) or "tidak ada kata kunci dominan"
+    tr = ai_input.get("trackers", {}) or {}
+    tr_bits = []
+    for label, key in (("GA4", "ga4"), ("UA", "ua"), ("GTM", "gtm"), ("AdSense", "adsense"), ("Meta Pixel", "fb_pixel")):
+        if tr.get(key):
+            tr_bits.append(f"{label}={', '.join(tr[key][:2])}")
+    pm = ai_input.get("payment_mentions", {}) or {}
+    return (
+        f"Ringkasan ini disusun secara lokal (non-AI) dari data OSINT yang sudah terverifikasi. "
+        f"Domain {ai_input.get('seed_domain')} merespons HTTP {ai_input.get('http_status')} pada URL {ai_input.get('final_url') or '-'}. "
+        f"Indikator perjudian daring yang terdeteksi antara lain: {top_kw}. "
+        f"Infrastruktur berjalan pada IP {ai_input.get('ip_info', {}).get('query', '-')} "
+        f"({ai_input.get('ip_info', {}).get('as', '-')}), registrar {ai_input.get('rdap', {}).get('registrar', '-') or '-'}. "
+        f"Pelacak/aset pihak ketiga: {', '.join(tr_bits) or 'tidak terdeteksi'}. "
+        f"Metode pembayaran yang disebut di halaman publik: "
+        f"{', '.join((pm.get('banks') or []) + (pm.get('ewallets_qris') or [])) or 'tidak terdeteksi'}. "
+        f"Klaster: {ai_input.get('cluster_count', 0)} domain terkait terverifikasi melalui sinyal favicon/tracker/NS/IP/pola seri. "
+        f"Jalur tindakan yang disarankan: aduan Komdigi/TrustPositif (aduankonten.id), abuse desk registrar/hosting, "
+        f"dan permintaan takedown APK/Play Store bila tersedia."
+    )
+
+
+def _dns_light(domain: str) -> dict:
+    out = {"A": [], "NS": []}
     try:
-        r = requests.post(
-            "https://api.netraruntime.com/v1/chat/completions",
-            headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-            json={
-                "model": "deepseek/deepseek-v4.1-flash:uncensored",
-                "messages": [{"role": "user", "content": prompt}],
-                "max_tokens": 500,
-                "temperature": 0.2,
-            },
-            timeout=35,
+        res = dns.resolver.Resolver()
+        res.nameservers = ["1.1.1.1", "8.8.8.8"]
+        res.lifetime = 4
+        for rtype in ("A", "NS"):
+            try:
+                out[rtype] = sorted({str(r).strip().rstrip(".") for r in res.resolve(domain, rtype)})
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return out
+
+
+def _profile_cluster_domain(domain: str) -> dict:
+    prof = {
+        "domain": domain,
+        "status": 0,
+        "ip": "",
+        "ns": [],
+        "favicon_mmh3": None,
+        "tracker_ids": [],
+        "apk_hosts": [],
+        "title": "",
+        "error": "",
+    }
+    try:
+        r = requests.get(f"https://{domain}/", headers=HEADERS, timeout=7, allow_redirects=True)
+        prof["status"] = r.status_code
+        html = r.text[:250000]
+        soup = BeautifulSoup(html, "html.parser")
+        if soup.title:
+            prof["title"] = soup.title.get_text(" ", strip=True)[:100]
+        prof["tracker_ids"] = sorted(
+            set(
+                re.findall(r"\bG-[A-Z0-9]{6,12}\b", html)
+                + re.findall(r"\bUA-\d{4,10}-\d{1,4}\b", html)
+                + re.findall(r"\bGTM-[A-Z0-9]{5,10}\b", html)
+                + re.findall(r"\bca-pub-\d{10,20}\b", html)
+                + re.findall(r"fbq\(\s*['\"]init['\"]\s*,\s*['\"](\d{8,20})['\"]", html)
+            )
         )
-        if r.status_code == 200:
-            return r.json()["choices"][0]["message"]["content"].strip()
-        return f"[Netra API HTTP {r.status_code}]"
+        prof["apk_hosts"] = sorted(
+            {registrable_domain(m) for m in re.findall(r"https?://[^\s'\"<>]+\.apk", html, re.I) if m}
+        )
+        fav = fetch_favicon_hash(r.url or f"https://{domain}/", html)
+        prof["favicon_mmh3"] = fav.get("mmh3")
     except Exception as e:
-        return f"[Netra API error: {e}]"
+        prof["error"] = str(e)[:90]
+    d = _dns_light(domain)
+    prof["ip"] = (d["A"] or [""])[0]
+    prof["ns"] = d["NS"]
+    return prof
 
 
-def collect_target(seed_domain: str, initial_url: str = "", urlscan_meta: dict = None, out_dir: Path = None) -> dict:
+def profile_cluster_domains(seed_ctx: dict, domains: list, limit: int = 24, workers: int = 8) -> list:
+    """Fetch per-domain cluster signals so every KLASTER_* claim is evidenced per domain,
+    not merely inherited from the seed page."""
+    targets = [d for d in domains if d and d != seed_ctx.get("seed_domain")][:limit]
+    if not targets:
+        return []
+    print(f"    -> Profiling {len(targets)} domain klaster (favicon/NS/tracker/APK/http)...")
+    profiles = []
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        futs = {ex.submit(_profile_cluster_domain, d): d for d in targets}
+        for fut in as_completed(futs):
+            try:
+                profiles.append(fut.result())
+            except Exception:
+                continue
+    seed_ip = seed_ctx.get("primary_ip", "")
+    seed_asn = seed_ctx.get("asn", "")
+    seed_ns = set(seed_ctx.get("ns") or [])
+    seed_fav = seed_ctx.get("favicon_mmh3")
+    seed_trackers = set(seed_ctx.get("tracker_ids") or [])
+    seed_apk_hosts = set(seed_ctx.get("apk_hosts") or [])
+    seed_sans = set(seed_ctx.get("sans") or [])
+    brand = (seed_ctx.get("brand") or "").lower()
+    shared_ip_ok = bool(seed_ip) and not is_shared_cdn_ip(seed_ip, seed_asn)
+
+    for p in profiles:
+        matches = []
+        if seed_fav is not None and p.get("favicon_mmh3") == seed_fav:
+            matches.append("favicon")
+        if seed_trackers and set(p.get("tracker_ids") or []) & seed_trackers:
+            matches.append("tracker")
+        if seed_ns and set(p.get("ns") or []) == seed_ns:
+            matches.append("ns")
+        if shared_ip_ok and p.get("ip") == seed_ip:
+            matches.append("ip")
+        if seed_apk_hosts and set(p.get("apk_hosts") or []) & seed_apk_hosts:
+            matches.append("apk")
+        if p["domain"] in seed_sans:
+            matches.append("cert")
+        if brand and (brand in p["domain"].lower() or brand in (p.get("title") or "").lower()):
+            matches.append("pola seri")
+        p["matches"] = matches
+    profiles.sort(key=lambda x: (-len(x["matches"]), x["domain"]))
+    return profiles
+
+
+def fetch_payment_evidence(out_dir: Path, base_url: str, html: str, ts_human: str) -> dict:
+    """Follow the deposit page and record only instruments the operator displays publicly."""
+    candidates = []
+    try:
+        candidates.append(pick_payment_url(base_url, html))
+    except Exception:
+        pass
+    candidates += [urljoin(base_url, "/deposit"), urljoin(base_url, "/deposit/")]
+    best = {}
+    for url in candidates:
+        try:
+            r = requests.get(url, headers=HEADERS, timeout=15)
+            if r.status_code != 200 or len(r.text) < 1000:
+                continue
+            data = scan_payment(r.text, r.url)
+            score = (
+                len(data["banks"]) * 3 + len(data["ewallets"]) * 2
+                + len(data["qris"]) + len(data["va"]) + (1 if data["min_deposit"] else 0)
+            )
+            if score and score > best.get("_score", -1):
+                data["_score"] = score
+                best = data
+            if score >= 4:
+                break
+        except Exception:
+            continue
+    if not best:
+        return {}
+    best.pop("_score", None)
+    ss = out_dir / "screenshot_deposit.png"
+    try:
+        if take_screenshot(best.get("page_url") or base_url, ss, ts_human):
+            best["screenshot_path"] = str(ss)
+    except Exception:
+        pass
+    return best
+
+
+def download_cluster_screenshots(out_dir: Path, signals: list, cluster_meta: dict, limit: int = 6) -> list:
+    """Save urlscan archive screenshots for matched cluster domains (evidence must be graphical)."""
+    shot_dir = out_dir / "cluster_shots"
+    shot_dir.mkdir(parents=True, exist_ok=True)
+    picked = [p for p in signals if p.get("matches")][:limit]
+    for p in picked:
+        url = (cluster_meta.get(p["domain"], {}) or {}).get("urlscan_screenshot", "")
+        if not url:
+            try:
+                q = requests.get(
+                    "https://urlscan.io/api/v1/search/",
+                    params={"q": f"page.domain:{p['domain']}", "size": 1},
+                    headers=HEADERS,
+                    timeout=15,
+                )
+                if q.status_code == 200 and q.json().get("results"):
+                    url = q.json()["results"][0].get("screenshot", "")
+            except Exception:
+                url = ""
+        if not url:
+            continue
+        dst = shot_dir / f"{p['domain']}.png"
+        if dst.exists() and dst.stat().st_size > 2000:
+            p["screenshot_path"] = str(dst)
+            continue
+        try:
+            r = requests.get(url, headers=HEADERS, timeout=20)
+            if r.status_code == 200 and len(r.content) > 2000:
+                dst.write_bytes(r.content)
+                p["screenshot_path"] = str(dst)
+        except Exception:
+            continue
+    got = sum(1 for p in picked if p.get("screenshot_path"))
+    print(f"    -> Screenshot klaster tersimpan: {got}/{len(picked)}")
+    return picked
+
+
+def collect_target(seed_domain: str, initial_url: str = "", urlscan_meta: dict = None, out_dir: Path = None, previous_cluster: list = None) -> dict:
     seed = clean_domain(seed_domain)
     now_wib = datetime.datetime.now(WIB)
     found_at = now_wib.isoformat(timespec="seconds")
@@ -545,14 +874,39 @@ def collect_target(seed_domain: str, initial_url: str = "", urlscan_meta: dict =
 
     html_analysis = analyze_html(http_data.get("html", ""), http_data.get("final_url") or target_url)
     fav_data = fetch_favicon_hash(http_data.get("final_url") or target_url, http_data.get("html", ""))
+    prev_map = {}
+    for c in previous_cluster or []:
+        d = clean_domain(c.get("domain", "") if isinstance(c, dict) else c)
+        if d and d != seed:
+            prev_map[d] = c if isinstance(c, dict) else {"domain": d}
     urlscan_related = query_urlscan_cluster(
         seed,
         ip=primary_ip,
         asn=ip_info.get("as", ""),
         title=html_analysis.get("title", ""),
         fav_hash=fav_data.get("mmh3"),
+        previous=prev_map,
     )
     crtsh_data = query_crtsh(seed)
+
+    # Per-domain cluster signals: every KLASTER_* claim must be provable on the
+    # cluster members themselves, not just assumed from the seed page.
+    cluster_hostnames = [d for d in urlscan_related.keys() if d != seed]
+    ha_tr = html_analysis.get("trackers", {})
+    seed_ctx = {
+        "seed_domain": seed,
+        "primary_ip": primary_ip,
+        "asn": ip_info.get("as", ""),
+        "ns": dns_data.get("NS") or [],
+        "favicon_mmh3": fav_data.get("mmh3"),
+        "tracker_ids": (ha_tr.get("ga4", []) + ha_tr.get("ua", []) + ha_tr.get("gtm", [])
+                        + ha_tr.get("adsense", []) + ha_tr.get("fb_pixel", [])),
+        "apk_hosts": sorted({registrable_domain(u) for u in html_analysis.get("apk_links", [])}),
+        "sans": tls_data.get("sans") or [],
+        "brand": extract_brand_token(seed, html_analysis.get("title", "")),
+    }
+    cluster_signals = profile_cluster_domains(seed_ctx, cluster_hostnames, limit=30)
+    download_cluster_screenshots(out_dir, cluster_signals, urlscan_related)
 
     # Screenshot: try live Chrome first, fallback to urlscan archive screenshot
     ss_path = out_dir / "screenshot_main.png"
@@ -564,6 +918,11 @@ def collect_target(seed_domain: str, initial_url: str = "", urlscan_meta: dict =
         us_ss = (urlscan_meta or {}).get("urlscan_screenshot") or (urlscan_related.get(seed, {}).get("urlscan_screenshot", ""))
         if download_urlscan_screenshot(us_ss, ss_path, seed, ts_human):
             ss_source = "urlscan_archive"
+
+    payment = fetch_payment_evidence(out_dir, http_data.get("final_url") or target_url, http_data.get("html", ""), ts_human)
+    if payment:
+        print(f"    -> Pembayaran publik: banks={len(payment.get('banks', []))} ewallets={len(payment.get('ewallets', []))} "
+              f"qris={len(payment.get('qris', []))} va={len(payment.get('va', []))}")
 
     # Build cluster summary
     cluster_domains = []
@@ -584,14 +943,19 @@ def collect_target(seed_domain: str, initial_url: str = "", urlscan_meta: dict =
         "keywords": html_analysis["keywords"],
         "fingerprint": html_analysis["fingerprint"],
         "legal_claims": html_analysis["legal_claims"],
+        "legal_license_context": html_analysis.get("legal_license_context", False),
         "trackers": html_analysis["trackers"],
+        "ad_networks": html_analysis.get("ad_networks", []),
         "apk_links": html_analysis["apk_links"],
         "payment_mentions": html_analysis["payment_mentions"],
         "favicon_mmh3": fav_data.get("mmh3"),
         "cluster_count": len(cluster_domains),
         "sample_cluster_domains": [c["domain"] for c in cluster_domains[:10]],
+        "cluster_signal_classes": sorted({m for p in cluster_signals for m in p.get("matches", [])}),
     }
-    ai_analysis = call_netra_deepseek(ai_input)
+    ai_analysis, ai_status = call_netra_deepseek(ai_input)
+    if not ai_analysis:
+        ai_analysis = local_method_summary(ai_input)
 
     # Remove raw HTML before saving JSON
     http_saved = {k: v for k, v in http_data.items() if k != "html"}
@@ -609,10 +973,15 @@ def collect_target(seed_domain: str, initial_url: str = "", urlscan_meta: dict =
         "favicon": fav_data,
         "urlscan_meta": urlscan_meta or urlscan_related.get(seed, {}),
         "cluster_domains": cluster_domains,
+        "cluster_signals": cluster_signals,
+        "seed_cluster_context": seed_ctx,
         "crtsh": crtsh_data,
+        "payment": payment,
         "screenshot_path": str(ss_path) if ss_source else "",
         "screenshot_source": ss_source,
         "ai_analysis": ai_analysis,
+        "ai_status": ai_status,
+        "ai_generated_at": ts_human,
     }
     with open(out_dir / "evidence.json", "w", encoding="utf-8") as f:
         json.dump(result, f, indent=2, ensure_ascii=False)

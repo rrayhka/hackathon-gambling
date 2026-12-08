@@ -4,6 +4,7 @@ Hackathon 303 — Standalone OSINT & Dossier CLI (Zero Agent Token Usage)
 Menggunakan OSINT halaman publik + Netra DeepSeek API (.env) -> claims.json + Dossier PDF.
 """
 import argparse
+import datetime
 import json
 import os
 import re
@@ -31,7 +32,7 @@ def cmd_discover(args):
     disc_mod.main(custom_queries=args.query, days=args.days)
     print("[2/2] Probing kandidat live teratas...")
     subprocess.run([sys.executable, "-u", str(ROOT / "tools" / "probe_top.py")], check=False)
-    print("Selesai! Jalankan `.\judol auto --count 5` untuk langsung membuat dossier dari kandidat baru.")
+    print("Selesai! Jalankan `.\\judol auto --count 5` untuk langsung membuat dossier dari kandidat baru.")
 
 
 def _load_urlscan_index() -> dict:
@@ -40,6 +41,45 @@ def _load_urlscan_index() -> dict:
         return {}
     data = json.loads(p.read_text(encoding="utf-8"))
     return {c["root_domain"]: c for c in data.get("candidates", [])}
+
+
+BASE_INFO_CODES = {"EVID_BASIC", "EVID_ACTIVE", "EVID_FINGERPRINT", "EVID_KEYWORD", "LINK_ALT"}
+BASE_INFO_CAP = 8
+CLUSTER_CAP = 20
+
+
+def score_claims(claims: list) -> dict:
+    """Model skor situs: base info cap 8, klaster cap 20, PAY & ACT di luar cap."""
+    raw = 0
+    base = cluster = pay = act = juri = 0
+    for cl in claims:
+        code = cl.get("item_code", "")
+        pts, cls = ITEM_POINTS.get(code, (0, ""))
+        if code.startswith("PAY_"):
+            pay += pts
+            if cls == "JURI":
+                juri += pts
+        elif code.startswith("ACT_"):
+            act = max(act, pts)
+            if cls == "JURI":
+                juri += pts
+        elif code in BASE_INFO_CODES:
+            base += pts
+        else:
+            cluster += pts
+            if cls in ("SEMI", "JURI"):
+                juri += pts
+        raw += pts
+    estimate = min(min(base, BASE_INFO_CAP) + cluster, CLUSTER_CAP) + pay + act
+    return {
+        "raw": raw,
+        "base": base,
+        "cluster": cluster,
+        "pay": pay,
+        "act": act,
+        "juri_pending": juri,
+        "estimate": estimate,
+    }
 
 
 def _update_summary():
@@ -55,9 +95,7 @@ def _update_summary():
         if not c_path.exists() or not pdf_path.exists():
             continue
         c_obj = json.loads(c_path.read_text(encoding="utf-8"))
-        pts_map = dict(ITEM_POINTS)
-        pts_map.update({"ACT_TICKET": (3, "SEMI"), "ACT_ADUAN": (3, "SEMI"), "ACT_ACK": (4, "SEMI")})
-        raw_pts = sum(pts_map.get(cl["item_code"], (0, ""))[0] for cl in c_obj.get("claims", []))
+        sc = score_claims(c_obj.get("claims", []))
         reader = PdfReader(str(pdf_path))
         summaries.append({
             "seed_domain": c_obj["seed_domain"],
@@ -65,8 +103,13 @@ def _update_summary():
             "claims_path": str(c_path),
             "pages": len(reader.pages),
             "claims_count": len(c_obj.get("claims", [])),
-            "raw_points": raw_pts,
-            "capped_points": min(20, raw_pts),
+            "raw_points": sc["raw"],
+            "base_points": sc["base"],
+            "cluster_points": sc["cluster"],
+            "pay_points": sc["pay"],
+            "act_points": sc["act"],
+            "juri_pending": sc["juri_pending"],
+            "capped_points": sc["estimate"],
             "cluster_count": len(c_obj.get("cluster_claim", [])),
             "verified": True,
         })
@@ -353,6 +396,54 @@ def cmd_report(args):
         print("Dilewati. Kamu bisa tambahkan nanti kapan saja lewat: .\\judol add-ticket ...")
 
 
+def cmd_revalidate(args):
+    """Re-verifikasi domain yang sudah ada: ambil ulang OSINT + sinyal klaster, lalu rebuild dossier.
+
+    Ini yang menyegarkan found_at (waktu verifikasi) dan memperbaiki klaim/bukti yang lemah.
+    """
+    by_root = _load_urlscan_index()
+    if args.domains:
+        doms = [clean_domain(d) for d in args.domains]
+    else:
+        sub_root = ROOT / "submissions"
+        doms = sorted(p.name for p in sub_root.iterdir() if p.is_dir()) if sub_root.exists() else []
+    if not doms:
+        print("Belum ada folder submissions/. Jalankan dulu: .\\judol run <domain>")
+        return
+    for dom in doms:
+        ev_dir = ROOT / "evidence" / dom
+        sub_dir = ROOT / "submissions" / dom
+        meta = by_root.get(dom, {})
+        prev_cluster = []
+        if (ev_dir / "evidence.json").exists():
+            try:
+                prev = json.loads((ev_dir / "evidence.json").read_text(encoding="utf-8"))
+                prev_cluster = prev.get("cluster_domains", []) or []
+            except Exception:
+                prev_cluster = []
+        print(f"\n=== REVALIDATE {dom} (klaster lama: {len(prev_cluster)} domain) ===")
+        collect_target(
+            dom,
+            initial_url=f"https://{dom}/",
+            urlscan_meta=meta,
+            out_dir=ev_dir,
+            previous_cluster=prev_cluster,
+        )
+        build_submission(ev_dir / "evidence.json", sub_dir, team_name=args.team, contact=args.contact)
+    _update_summary()
+    cmd_verify(args)
+
+
+def cmd_mark_submitted(args):
+    """Catat domain yang sudah dikirim manual di situs agar tidak terkirim dobel."""
+    from submitter import load_submitted, record_submission, save_submitted
+    state = load_submitted()
+    dom = clean_domain(args.domain)
+    record_submission(state, dom)
+    save_submitted(state)
+    print(f"[+] {dom} ditandai terkirim (total {state[dom]['submissions']}x).")
+
+
 def cmd_set_team(args):
     sub_root = ROOT / "submissions"
     ev_root = ROOT / "evidence"
@@ -424,12 +515,21 @@ def cmd_verify(_args):
 
         chk_seed = (c_obj["seed_domain"] == dom) and ("/" not in dom) and (not dom.startswith("www."))
         chk_ai = any("deepseek" in x.lower() for x in c_obj.get("ai_used", []))
-        chk_pages = len(reader.pages) == 9 and all(len((pg.extract_text() or "").strip()) >= 40 for pg in reader.pages)
+        chk_pages = len(reader.pages) >= 9 and all(len((pg.extract_text() or "").strip()) >= 40 for pg in reader.pages)
         chk_evpage = all(1 <= cl["evidence_page"] <= len(reader.pages) for cl in c_obj["claims"])
         chk_size = c_path.stat().st_size < 65536 and p_path.stat().st_size < 25 * 1024 * 1024
         chk_noleak = (not key) or (key not in c_raw and key not in pdf_txt)
         chk_clean = all(not d.endswith((".sch.id", ".ac.id", ".go.id", ".edu", ".gov")) for d in c_obj.get("cluster_claim", []))
-        ok = all([chk_seed, chk_ai, chk_pages, chk_evpage, chk_size, chk_noleak, chk_clean])
+        chk_count = 1 <= len(c_obj["claims"]) <= 40 and len({c["item_code"] for c in c_obj["claims"]}) == len(c_obj["claims"])
+        chk_img = all(len(reader.pages[cl["evidence_page"] - 1].images) > 0 for cl in c_obj["claims"])
+        chk_ai_evidence = "[Netra API" not in pdf_txt and "Netra API error" not in pdf_txt
+        try:
+            found = datetime.datetime.fromisoformat(c_obj["found_at"])
+            now = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=7)))
+            chk_age = (now - found).total_seconds() <= 24 * 3600
+        except Exception:
+            chk_age = False
+        ok = all([chk_seed, chk_ai, chk_pages, chk_evpage, chk_size, chk_noleak, chk_clean, chk_count, chk_ai_evidence, chk_age, chk_img])
         all_ok_global = all_ok_global and ok
 
         mult = 1.0 if idx <= 4 else 0.5
@@ -437,9 +537,13 @@ def cmd_verify(_args):
         total_eff += eff
         kb = p_path.stat().st_size // 1024
         print(
-            f"{idx:2d}. {dom:26s} | pts={s['capped_points']:2d} (x{mult}={eff:4.1f}) | "
-            f"claims={s['claims_count']:2d} | cluster={s['cluster_count']:2d} | "
-            f"pdf={kb:4d}KB | PASS={ok}"
+            f"{idx:2d}. {dom:26s} | est={s['capped_points']:2d} (x{mult}={eff:4.1f}) | "
+            f"base={s.get('base_points', 0):2d} klaster={s.get('cluster_points', 0):2d} "
+            f"pay={s.get('pay_points', 0):2d} act={s.get('act_points', 0):2d} juri={s.get('juri_pending', 0):2d} | "
+            f"claims={s['claims_count']:2d} | pdf={kb:4d}KB | PASS={ok}"
+            + ("" if ok else f" | !seed={chk_seed} ai={chk_ai} ai_ev={chk_ai_evidence} pages={chk_pages} "
+                             f"evpage={chk_evpage} size={chk_size} leak={chk_noleak} clean={chk_clean} "
+                             f"count={chk_count} age24h={chk_age} gambar={chk_img}")
         )
     print(f"SEMUA LOLOS CHECKLIST: {all_ok_global}")
     print(f"ESTIMASI TOTAL SKOR (Top 4 x1.0 + sisanya x0.5): {total_eff:.1f} poin\n")
@@ -494,6 +598,16 @@ def main():
     p_team.add_argument("--team", default=DEFAULT_TEAM, help="Nama tim baru (default dari .env TEAM_NAME)")
     p_team.add_argument("--contact", default=DEFAULT_CONTACT, help="Email kontak baru (default dari .env TEAM_CONTACT)")
     p_team.set_defaults(func=cmd_set_team)
+
+    p_reval = sub.add_parser("revalidate", help="Ambil ulang OSINT + sinyal klaster lalu rebuild dossier (segarkan found_at & klaim)")
+    p_reval.add_argument("domains", nargs="*", help="Domain spesifik (kosongkan untuk semua di submissions/)")
+    p_reval.add_argument("--team", default=DEFAULT_TEAM, help="Nama tim")
+    p_reval.add_argument("--contact", default=DEFAULT_CONTACT, help="Email kontak")
+    p_reval.set_defaults(func=cmd_revalidate)
+
+    p_mark = sub.add_parser("mark-submitted", help="Tandai domain yang sudah dikirim manual di situs (anti kirim dobel)")
+    p_mark.add_argument("domain", help="Seed domain")
+    p_mark.set_defaults(func=cmd_mark_submitted)
 
     p_tick = sub.add_parser("add-ticket", help="Tambahkan ref_id laporan resmi (ACT_ADUAN / ACT_TICKET) ke claims.json & Halaman 9 PDF")
     p_tick.add_argument("domain", help="Seed domain")

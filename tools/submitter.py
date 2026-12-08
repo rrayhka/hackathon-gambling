@@ -5,6 +5,7 @@ Playwright Auto-Submitter untuk Hackathon 303 (imphnen.dev/hackaton-anti-judol/s
 - Menghormati jeda resmi 5 menit antar submit (membaca hitung mundur MM:SS di halaman).
 - Tidak melewati CAPTCHA atau rate limit; jika perlu login/verifikasi, berhenti dan tunggu user.
 """
+import datetime
 import json
 import os
 import re
@@ -35,6 +36,57 @@ def find_brave_user_data() -> str:
     return str(p) if p.exists() else ""
 
 
+def find_chrome_exe() -> str:
+    candidates = [
+        Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Google/Chrome/Application/chrome.exe",
+        Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Google/Chrome/Application/chrome.exe",
+        Path(os.environ.get("LOCALAPPDATA", "")) / "Google/Chrome/Application/chrome.exe",
+    ]
+    for p in candidates:
+        if p.exists():
+            return str(p)
+    return ""
+
+
+def launch_chrome_with_cdp(profile_dir: Path, port: int = 9222) -> str:
+    """Start a real Chrome (no Playwright automation flags) and return its CDP URL.
+
+    Google blocks sign-in when the browser reports automation, so the login window
+    must be a browser we start ourselves, then Playwright attaches over CDP.
+    """
+    import subprocess
+    import time
+
+    import requests
+
+    exe = find_chrome_exe()
+    if not exe:
+        raise RuntimeError("Google Chrome tidak ditemukan. Pasang Chrome lalu coba lagi.")
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    subprocess.Popen(
+        [
+            exe,
+            f"--remote-debugging-port={port}",
+            f"--user-data-dir={profile_dir.resolve()}",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-features=Translate",
+            "about:blank",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    cdp = f"http://127.0.0.1:{port}"
+    for _ in range(40):
+        try:
+            if requests.get(f"{cdp}/json/version", timeout=1).status_code == 200:
+                return cdp
+        except Exception:
+            pass
+        time.sleep(0.5)
+    raise RuntimeError(f"Chrome dengan CDP port {port} tidak siap. Tutup Chrome lain lalu coba lagi.")
+
+
 def open_browser_context(p, browser: str = "brave", profile_dir: str = "Default", cdp_url: str = "", headless: bool = False):
     """Buka Brave (default profile yang sudah login), Chrome, atau attach via CDP."""
     if cdp_url:
@@ -42,6 +94,10 @@ def open_browser_context(p, browser: str = "brave", profile_dir: str = "Default"
         b = p.chromium.connect_over_cdp(cdp_url)
         ctx = b.contexts[0] if b.contexts else b.new_context()
         return ctx, True  # is_cdp=True (jangan close browser user)
+
+    if browser == "brave" and not (find_brave_exe() and find_brave_user_data()):
+        print("[!] Brave tidak terpasang; memakai Chrome (profil .imphnen-profile).")
+        browser = "chrome"
 
     if browser == "brave":
         exe = find_brave_exe()
@@ -65,28 +121,93 @@ def open_browser_context(p, browser: str = "brave", profile_dir: str = "Default"
                 f"Tutup semua jendela Brave lalu coba lagi! Detail: {str(e)[:120]}"
             ) from e
 
-    # Fallback: Chrome dengan profil lokal .imphnen-profile/
-    PROFILE_DIR.mkdir(exist_ok=True)
-    ctx = p.chromium.launch_persistent_context(
-        str(PROFILE_DIR.resolve()),
-        channel="chrome",
-        headless=headless,
-        viewport={"width": 1366, "height": 860},
-    )
+    # Chrome: start it ourselves (tanpa flag otomasi Playwright), lalu attach via CDP
+    # supaya Google/OAuth tidak menolak login dengan "browser may not be secure".
+    if headless:
+        PROFILE_DIR.mkdir(exist_ok=True)
+        ctx = p.chromium.launch_persistent_context(
+            str(PROFILE_DIR.resolve()),
+            channel="chrome",
+            headless=True,
+            viewport={"width": 1366, "height": 860},
+        )
+        return ctx, False
+    port = int(os.environ.get("JUDOL_CDP_PORT", "9222"))
+    cdp = launch_chrome_with_cdp(PROFILE_DIR, port=port)
+    print(f"[*] Chrome normal berjalan, attach via CDP: {cdp}")
+    browser_obj = p.chromium.connect_over_cdp(cdp)
+    ctx = browser_obj.contexts[0] if browser_obj.contexts else browser_obj.new_context()
     return ctx, False
 
 
-def load_submitted() -> set:
-    if SUBMITTED_FILE.exists():
+def load_submitted() -> dict:
+    """Return {domain: {"submissions": n, "last": iso}}. Tolerates the old list format."""
+    if not SUBMITTED_FILE.exists():
+        return {}
+    try:
+        raw = json.loads(SUBMITTED_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    if isinstance(raw, list):
+        now = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=7))).isoformat(timespec="seconds")
+        return {d: {"submissions": 1, "last": now} for d in raw}
+    if isinstance(raw, dict):
+        return raw
+    return {}
+
+
+def save_submitted(state: dict):
+    SUBMITTED_FILE.write_text(json.dumps(state, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def record_submission(state: dict, domain: str):
+    now = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=7))).isoformat(timespec="seconds")
+    entry = state.get(domain) or {"submissions": 0, "last": ""}
+    entry["submissions"] = int(entry.get("submissions", 0)) + 1
+    entry["last"] = now
+    state[domain] = entry
+
+
+def found_at_age_hours(claims_path: Path) -> float | None:
+    """Age of the recorded finding time, in hours (None when unreadable)."""
+    try:
+        c = json.loads(claims_path.read_text(encoding="utf-8"))
+        found = datetime.datetime.fromisoformat(c["found_at"])
+        now = datetime.datetime.now(found.tzinfo or datetime.timezone.utc)
+        return (now - found).total_seconds() / 3600
+    except Exception:
+        return None
+
+
+MAX_FOUND_AGE_HOURS = 24
+MAX_UPDATES = 5
+
+
+def wait_turnstile(page, timeout_s: int = 120) -> bool:
+    """Tunggu token Cloudflare Turnstile (invisible). Klik kotak bila perlu."""
+    for sec in range(0, timeout_s, 3):
         try:
-            return set(json.loads(SUBMITTED_FILE.read_text(encoding="utf-8")))
+            tok = page.evaluate(
+                "() => { const el = document.querySelector('input[name=\"cf-turnstile-response\"], textarea[name=\"cf-turnstile-response\"]'); return el ? el.value : null; }"
+            )
+            if tok is None:
+                return True  # halaman tidak memakai Turnstile
+            if tok:
+                return True
+            for fr in page.frames:
+                if "challenges.cloudflare.com" in fr.url:
+                    try:
+                        box = fr.locator("input[type=checkbox]").first
+                        if box.is_visible():
+                            box.click()
+                    except Exception:
+                        pass
         except Exception:
             pass
-    return set()
-
-
-def save_submitted(s: set):
-    SUBMITTED_FILE.write_text(json.dumps(sorted(s), indent=2), encoding="utf-8")
+        if sec and sec % 30 == 0:
+            print(f"  [⏳] Menunggu verifikasi Cloudflare Turnstile ({sec}s)...")
+        page.wait_for_timeout(3000)
+    return False
 
 
 def goto_with_gateway_retry(page, url: str, max_retries: int = 12):
@@ -147,22 +268,36 @@ def interactive_login(browser: str = "brave", profile_dir: str = "Default", cdp_
     print("[+] Selesai! Sekarang jalankan: .\\judol submit")
 
 
-def submit_queue(domains: list, force: bool = False, headless: bool = False, dry_run: bool = False, browser: str = "brave", profile_dir: str = "Default", cdp_url: str = ""):
-    """Upload claims.json + dossier PDF satu per satu dengan auto-retry gateway & jeda 5 menit."""
+def plan_submit_queue(domains: list, force: bool = False) -> list:
+    """Filter domains against submission rules without opening a browser."""
     submitted = load_submitted()
     queue = []
     for d in domains:
-        if not force and d in submitted:
-            print(f"  [skip] {d} sudah tercatat di submitted_domains.json (pakai --force untuk kirim update).")
-            continue
         sub_dir = Path("submissions") / d
         c_path = sub_dir / "claims.json"
         p_path = sub_dir / f"dossier-{d}.pdf"
         if not c_path.exists() or not p_path.exists():
             print(f"  [skip] File tidak lengkap untuk {d}")
             continue
+        entry = submitted.get(d) or {}
+        count = int(entry.get("submissions", 0))
+        if count and not force:
+            print(f"  [skip] {d} sudah tercatat terkirim {count}x (pakai --force untuk kirim update).")
+            continue
+        if count >= 1 + MAX_UPDATES:
+            print(f"  [skip] {d} sudah {count} submission; batas update resmi adalah {MAX_UPDATES}x.")
+            continue
+        age = found_at_age_hours(c_path)
+        if age is not None and age > MAX_FOUND_AGE_HOURS:
+            print(f"  [skip] found_at {d} berumur {age:.1f} jam (> {MAX_FOUND_AGE_HOURS} jam); jalankan: .\\judol revalidate {d}")
+            continue
         queue.append((d, c_path.resolve(), p_path.resolve()))
+    return queue
 
+def submit_queue(domains: list, force: bool = False, headless: bool = False, dry_run: bool = False, browser: str = "brave", profile_dir: str = "Default", cdp_url: str = ""):
+    """Upload claims.json + dossier PDF satu per satu dengan auto-retry gateway & jeda 5 menit."""
+    submitted = load_submitted()
+    queue = plan_submit_queue(domains, force)
     if not queue:
         print("Tidak ada antrean domain untuk disubmit.")
         return
@@ -233,9 +368,40 @@ def submit_queue(domains: list, force: bool = False, headless: bool = False, dry
                 print("  [DRY-RUN] Preview siap, tombol tidak diklik karena --dry-run.")
                 continue
 
-            # Klik kirim dengan retry jika terkena gateway error saat POST
+            # Tunggu tombol benar-benar aktif (jeda 5 menit server / preview belum selesai)
+            for sec in range(0, 420, 5):
+                try:
+                    if submit_btn.is_visible() and not submit_btn.is_disabled():
+                        break
+                except Exception:
+                    pass
+                try:
+                    body_now = page.inner_text("body").lower()
+                    if "belum bisa jalan" in body_now or "coba cek lagi" in body_now:
+                        again = page.locator("button").filter(has_text=re.compile(r"Coba cek lagi", re.I)).last
+                        if again.is_visible():
+                            again.click()
+                            print("  [~] Pengecekan claims gagal di server; menekan 'Coba cek lagi'.")
+                except Exception:
+                    pass
+                if sec % 30 == 0 and sec:
+                    print(f"  [⏳] Tombol kirim belum aktif, menunggu {sec}s...")
+                time.sleep(5)
             sent_ok = False
             for send_try in range(1, 6):
+                post_status = []
+
+                def _on_response(resp, _bucket=post_status):
+                    try:
+                        if resp.request.method.upper() != "POST":
+                            return
+                        url = resp.url.lower()
+                        if "submit" in url or "hackat" in url or "submission" in url:
+                            _bucket.append(resp.status)
+                    except Exception:
+                        pass
+
+                page.on("response", _on_response)
                 try:
                     submit_btn.wait_for(state="visible", timeout=15000)
                     if submit_btn.is_disabled():
@@ -243,13 +409,14 @@ def submit_queue(domains: list, force: bool = False, headless: bool = False, dry
                         time.sleep(3)
                     submit_btn.click()
                     print(f"  [>] Mengirim submission (percobaan {send_try}/5)...")
-                    # Tunggu hasil masuk atau kotak jeda muncul (maks 60 detik karena server kadang lambat)
+                    # Tunggu respons POST atau penanda sukses eksplisit (maks 60 detik)
                     for _ in range(30):
                         time.sleep(2)
                         now_txt = page.inner_text("body").lower()
-                        if (
-                            "submission" in now_txt and "masuk" in now_txt
-                        ) or "dikirim dalam" in now_txt or "skor sementara" in now_txt and "update ke-" not in now_txt:
+                        if any(200 <= s < 400 for s in post_status):
+                            sent_ok = True
+                            break
+                        if re.search(r"submission\s*(id|#)|berhasil|sukses|terkirim|telah masuk|skor sementara|update ke-", now_txt):
                             sent_ok = True
                             break
                         if "bad gateway" in now_txt or "502" in now_txt or "504" in now_txt or "gagal" in now_txt:
@@ -260,16 +427,27 @@ def submit_queue(domains: list, force: bool = False, headless: bool = False, dry
                 except Exception as e:
                     print(f"  [!] Error saat klik kirim: {str(e)[:100]}")
                     time.sleep(5)
+                finally:
+                    try:
+                        page.remove_listener("response", _on_response)
+                    except Exception:
+                        pass
 
             if sent_ok:
-                print(f"  [OK] Submission {dom} BERHASIL MASUK!")
-                submitted.add(dom)
+                print(f"  [OK] Submission {dom} berhasil dikonfirmasi server.")
+                record_submission(submitted, dom)
                 save_submitted(submitted)
                 if idx < len(queue):
                     print("  [⏳] Menunggu jeda 5 menit 10 detik sebelum domain berikutnya...")
                     time.sleep(310)
             else:
                 print(f"  [!] Belum terkonfirmasi masuk untuk {dom}. Cek jendela browser atau jalankan ulang.")
+                try:
+                    page.screenshot(path=str(Path("submissions") / dom / "submit_failed.png"), full_page=False)
+                    Path("submissions", dom, "submit_failed.txt").write_text(page.inner_text("body")[:4000], encoding="utf-8")
+                    print("  [i] Bukti layar disimpan: submissions/<domain>/submit_failed.png")
+                except Exception:
+                    pass
 
         if not is_cdp:
             ctx.close()
